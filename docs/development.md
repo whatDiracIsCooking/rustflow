@@ -48,7 +48,7 @@ and on `workflow_dispatch` instead of per PR. There are nine, one per
 lock-free protocol or cross-thread rule a machine-checked model states better
 than a paragraph: the notifier's wait protocol, the run storage's
 wake-after-last-release rule, the delivery of a failure under a runtime task,
-`Runtime::scope`'s join rule, a node's dispatch claim, the `AsyncHandle`
+the join rule of `Runtime::scope` and `Executor::scope`, a node's dispatch claim, the `AsyncHandle`
 delivery slot, the `TaskGroup` counter, the semaphore's
 park-and-reschedule rule, and the sweep of the other workers' queues a worker
 makes between arming its waiter and parking in it.

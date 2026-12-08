@@ -834,6 +834,10 @@ impl<'a> TaskGroup<'a> {
     /// `DESIGN.md`'s "Executor core" has the decision behind it and
     /// `BENCHMARKS.md` the measurements.
     ///
+    /// The wait may run any ready job on this worker, so a blocking lock
+    /// held across it can deadlock: [`Executor::corun`] has the hazard under
+    /// "Locks held across a corun".
+    ///
     /// # Panics
     ///
     /// Panics with the payload of the first child of this group to fail with

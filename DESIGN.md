@@ -1759,6 +1759,41 @@ the next pass does not answer them a fourth way (issues #129, #130, #133,
   state, there being no difference between the first count and the last when
   there is only one.
 
+- **A scoped spawn on the executor route** (issue #474). `Executor::scope`
+  is `Runtime::scope` for code that runs on a worker but was not handed the
+  body's `Runtime` -- a consumer whose all-GPU step fans per-GPU work out
+  several calls below the task body, inside library code. Before it, the
+  only borrowing spawn needed the body's `&mut Runtime`, and a spike had to
+  smuggle a lifetime-erased one through a thread-local. Upstream has the
+  route already, `Executor::task_group()`, whose children capture locals by
+  reference and whose docs make forgetting `corun` undefined behaviour; here
+  the join is the call's own. `Runtime::current()` was the other way to
+  reach the same code, and is declined: upstream has no accessor for the
+  current `tf::Runtime`, whose constructor is private.
+
+  It adds no `unsafe` site. `Scope` holds a private `Route` -- the runtime
+  reborrow, or a `TaskGroup` opened by id on the calling worker -- and both
+  routes pass their children through the one erasure `Scope::erase` (and its
+  runtime-shaped twin) and wait in the one `Scope::run`. The argument above
+  carries over because the inventory does: a group's children are counted
+  off in `finish_job` after their bodies are gone, through the same
+  early-out, and `TaskGroup::try_corun` waits on that count. Two differences
+  are stated where a caller reads them. A group's anchor has no parent, so a
+  cancelled *run* does not reach an executor scope's children; a sibling's
+  panic cancels the group instead, which makes "dropped unstarted" a race
+  the loom model now covers. And the wait is the id route's, so the
+  stack-depth bound under "Executor core" applies -- one frame per child
+  still outstanding, nothing for a fan-out of a few. `Scope::spawn_named`
+  and `Scope::spawn_runtime_named` came with it, naming a child for
+  observers as `TaskGroup`'s named forms do.
+
+  The issue also asked for the hazard upstream leaves implicit, and
+  `Executor::corun`'s "Locks held across a corun" states it, with every
+  other waiting call pointing there: a corunning worker runs any ready job
+  on its own stack, so a non-re-entrant lock held across the wait can be
+  taken again further down the same stack, and the wait never returns. The
+  consumer's model of it hit about once in a thousand waits.
+
 ## Observers
 
 - **The observer list is one atomic check on the path with no observers, and a
