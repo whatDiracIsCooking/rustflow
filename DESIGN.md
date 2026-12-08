@@ -1854,6 +1854,21 @@ the next pass does not answer them a fourth way (issues #129, #130, #133,
   for each wait alone; the two refusals that keep a task from reaching the
   builder are `compile_fail` doctests on `ScopeGraph` rather than prose.
 
+  The third erasure also earns the Miri lane's fifth witness, because the one
+  that module already had is `Scope`'s route and runs no node of a graph:
+  loom answers the ordering question and the interpreter answers the other
+  half, whether a worker really does touch a borrowed local after the frame
+  ended. The witness is
+  `scope_graph::a_panicking_task_leaves_its_successors_dropped_unstarted`
+  rather than the suite's cancelled-run case, which was the other candidate,
+  because it is the one of the two in which a closure that was **never
+  called** is dropped inside the call with a guard whose `Drop` writes through
+  a `&mut` into the frame that built it -- the same shape as the `Scope`
+  witness beside it, plus the unwind path -- where the cancelled-run case runs
+  every task it builds and so touches the erased borrows only from bodies. It
+  interprets in 2.0 s in the devcontainer against 7.7 s for the witness
+  already there, so the set stays comfortably inside its per-case cap.
+
   **Static and conditioner tasks are in; subflow, module and runtime tasks are
   declined.** The issue left this to the implementer on the test "in, if the
   same join covers them at no new argument". A condition or multi-condition
@@ -4753,9 +4768,9 @@ cases, many of them a multi-worker executor over thousands of nodes -- is not a
 job that finishes, and a weekly lane that covers the protocols is worth more
 than one that times out. So the lane runs the unit tests of the three modules
 whose discipline the type system is not checking for them, and then a
-**lifecycle witness set**: four integration cases, one per guarded module, each
-at two workers, the smallest pool in which every ordering those disciplines
-exist for is possible. The second step was the open question #429 was scoped
+**lifecycle witness set**: five integration cases over four guarded modules,
+one apiece and two for `executor::scope`, each at two workers, the smallest
+pool in which every ordering those disciplines exist for is possible. The second step was the open question #429 was scoped
 around, with a decline recorded here as its other branch; the branch taken is
 the lane, because the cost is bounded and measured, and
 [`docs/development.md`](docs/development.md) carries the figures and the cap
@@ -4764,14 +4779,16 @@ per case.
 Three things about that shape are decisions rather than consequences. **The
 witness set is not redundant with the step above it**: the crate's production
 `unsafe` is `executor/notifier.rs` and `executor/scope.rs` and nothing else,
-and no test module the first step selects reaches `scope.rs`, so its two
+and no test module the first step selects reaches `scope.rs`, so its three
 lifetime-erasing `transmute`s are under the interpreter in the witness set
-alone -- which is also why deleting a witness is not a tidy-up. **An ignore
+alone -- which is also why deleting a witness is not a tidy-up, and why
+`scope` has two witnesses rather than one: a route a witness does not run is
+an erasure this lane does not interpret (#476). **An ignore
 cannot hide in either step**: the first fails on an ignored test missing from
 the workflow's own reason table and the second on a witness that does not
 report exactly one passing case, so the answer to "what is ignored and why" is
 that nothing is, and it stays that answer without anybody checking. And **no
-witness is `cfg(miri)`-only**, all four being ordinary members of the gate's
+witness is `cfg(miri)`-only**, all five being ordinary members of the gate's
 `cargo test`, which keeps a case the interpreter depends on from rotting behind
 a flag nothing else builds. The nightly the lane carries is pinned by date in
 the two places that have to agree rather than tracking `nightly`, for the

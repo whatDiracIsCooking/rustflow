@@ -244,7 +244,7 @@ alone, for the reason under "What is not ported".
   the suite never executed; and weekly, the ten `loom` models under
   `tests/loom_*.rs` and a `miri` job on a date-pinned nightly — the unit tests
   of three modules whose discipline the type system is not checking, then a
-  four-case executor lifecycle witness set at two workers, which is the only
+  five-case executor lifecycle witness set at two workers, which is the only
   thing putting `src/executor/scope.rs` under the interpreter. Nothing in
   either Miri step is ignored. Four measurements of the crate's own
   documentation and tests sit beside that gate:

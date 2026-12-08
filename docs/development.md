@@ -84,29 +84,37 @@ a discipline the type system is not checking for them, which is the half of
 Miri that is the data-race detector rather than the aliasing model.
 
 The second step is the **lifecycle witness set**, and it is where the lane
-reaches `executor::scope`: that module's two lifetime-erasing `transmute`s
+reaches `executor::scope`: that module's three lifetime-erasing `transmute`s
 appear in no test module of the step above. The unit tests drive one waiter
 slot, one free node, one scheduler at a time, from the test's own thread,
 while the races those disciplines exist for are in the lifecycle — a worker
 parking in the notifier while another wakes it, a free node released by its
 last share on a thread that did not allocate it, `Runtime::scope` returning
 while a child it spawned is still being dropped. Reaching those takes a real
-pool with real work in it, so the step runs four cases from the integration
+pool with real work in it, so the step runs five cases from the integration
 suites, one per guarded module, each at **two workers**, the smallest pool in
 which every ordering those disciplines are for is possible:
 `basics::run_and_wait_simple` for the notifier,
 `task_group::a_silent_runtime_shaped_child_is_joined_and_reported_by_its_group`
 for `async_node`,
-`scope::a_cancelled_run_drops_every_unstarted_child_before_scope_returns` for
+`scope::a_cancelled_run_drops_every_unstarted_child_before_scope_returns` and
+`scope_graph::a_panicking_task_leaves_its_successors_dropped_unstarted` for
 `scope`, and `pipelines::set_callable_replaces_the_body_a_pipe_runs` for the
-pipeline scheduler. Three of those four pin the count; the cancellation case
-sweeps one to four workers, `tests/scope.rs` having no two-worker-only
-cancellation case, so two is one of the four shapes it runs rather than the
-only one. Each runs on its own, with its own wall time written into
+pipeline scheduler. `scope` has two of the five because it has two routes into
+the same erasure and a witness reaches only one: `Scope`'s children are free
+async nodes, while `ScopeGraph`'s tasks are nodes of a graph the call owns,
+joined by a `corun` whose two waits are what the third `transmute` rests on.
+Those two are also the two that sweep one to four workers rather than pinning
+the count, neither suite having a two-worker-only case of the shape, so two is
+one of the four each runs rather than the only one. Each case runs on its own,
+with its own wall time written into
 the job summary, because the affordability of this step is a measurement and
-not a hope: the four cost ten seconds of interpretation between them, seven
-and a half of those the cancelled-scope case, and some twenty seconds for the
-step including the build of the four test binaries. A `timeout` caps each case
+not a hope: the first four cost ten seconds of interpretation between them,
+seven and a half of those the cancelled-scope case, and some twenty seconds for
+the step including the build of the test binaries. The fifth has no figure from
+the runner yet — the job summary is where it will appear — and was measured only
+in the devcontainer, at 2.0 s against 7.7 s for the cancelled-scope case on the
+same box. A `timeout` caps each case
 at **five minutes** of interpretation, forty times the slowest of them — a
 watchdog on a witness that has stopped making progress, not a target.
 
@@ -683,11 +691,14 @@ modules whose discipline the type system is not checking and the four lifecycle
 races those disciplines exist for; the division worth remembering is that the
 crate's production `unsafe` is `executor/notifier.rs` and `executor/scope.rs`
 only, the first reached by the unit-test step and the second by **no** test
-module in it, so the witness set is the one thing putting `scope.rs`'s two
-lifetime-erasing `transmute`s under the interpreter. The costs are #429's
+module in it, so the witness set is the one thing putting `scope.rs`'s three
+lifetime-erasing `transmute`s under the interpreter — one witness per route,
+which is why there are five cases over four modules. The costs are #429's
 measurement of 2026-11-21 and are not re-taken here, the lane being weekly CI
 on a toolchain pinned apart from the gate's: ten seconds of interpretation over
-the four cases, seven and a half of them the cancelled-scope case, some twenty
-seconds for the step including the four builds, against a `timeout` of 300
-seconds per case. "Getting a toolchain" above has both steps in full, the two
+the first four cases, seven and a half of them the cancelled-scope case, some
+twenty seconds for the step including the builds, against a `timeout` of 300
+seconds per case. The fifth, added with the scoped graph, has no runner figure
+yet and cost 2.0 s in the devcontainer, where the cancelled-scope case costs
+7.7 s. "Getting a toolchain" above has both steps in full, the two
 `MIRIFLAGS` and why each is `crossbeam-epoch`'s rather than this crate's.
