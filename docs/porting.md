@@ -175,10 +175,12 @@ scheduler is not where a reader expects to find that. In the notifier, a
 worker about to park publishes its thread handle into the lock-free waiter
 stack and the notifier that pops it reads it back. In `scope`, added in step
 6, `Runtime::scope` erases a borrowed child closure's lifetime to the
-`'static` bound `Runtime::silent_async` needs, and `Executor::scope`
-(#474) the same lifetime to the bound a `TaskGroup`'s `silent_async` needs,
-each sound only because its `scope` joins every child — run to completion, panicked, or dropped unstarted —
-before it returns. The scheduler itself needs none: it was the ownership
+`'static` bound `Runtime::silent_async` needs, `Executor::scope`
+(#474) the same lifetime to the bound a `TaskGroup`'s `silent_async` needs, and
+`Executor::scope_graph` (#476) the same lifetime again to the bound a graph
+node's `Work` needs,
+each sound only because its own call joins everything it handed out — run to completion, panicked, or dropped unstarted —
+and drops it before returning. The scheduler itself needs none: it was the ownership
 discipline described under "A run owns the graph it walks" in
 [`DESIGN.md`](../DESIGN.md) that removed the last one, and every slice of
 dynamic tasking, of the async family and of the two steps after it has

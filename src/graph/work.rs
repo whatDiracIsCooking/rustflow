@@ -60,6 +60,14 @@ impl<R> Work<R> {
         Self(Mutex::new(Box::new(callable)))
     }
 
+    /// Wraps an already boxed callable as the work of a task, keeping the box
+    /// it arrived in: the seam [`ScopeGraph`](crate::ScopeGraph) needs, whose
+    /// bodies reach it as boxed trait objects because boxing is what its
+    /// lifetime erasure is performed on. [`Work::new`] would box the box.
+    pub(crate) fn from_boxed(callable: Box<dyn FnMut() -> R + Send + 'static>) -> Self {
+        Self(Mutex::new(callable))
+    }
+
     /// Runs the callable and hands back what it returned, which for a
     /// conditioner is the successors it selects.
     ///

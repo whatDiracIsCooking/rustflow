@@ -1814,6 +1814,88 @@ the next pass does not answer them a fourth way (issues #129, #130, #133,
   taken again further down the same stack, and the wait never returns. The
   consumer's model of it hit about once in a thousand waits.
 
+- **A scoped graph** (issue #476). `Executor::scope_graph` is `Executor::scope`
+  for work with *edges* in it: a consumer's all-GPU step is a broadcast, a task
+  per GPU and a reduce, all borrowing the caller's locals for one call, and
+  before this the crate had the two halves of that and never both -- a graph
+  whose tasks must be `'static`, or borrowing children with no edges between
+  them, so a stage before and a stage after were sequential code around a scope
+  and no observer or dump saw a graph. Here too upstream has the route already,
+  and unchecked: a `tf::Taskflow` on the stack, `[&]` captures, `precede`, and
+  `executor.corun(taskflow)` before the frame returns, with keeping those
+  captures alive left to the caller. The `'static` bound on
+  `FlowBuilder::emplace` is this port's safe translation of that; `scope_graph`
+  is the other half of it. A real-tree spike that wanted the graph had erased
+  the lifetime on the *consumer's* side instead -- a prebuilt `'static`
+  taskflow whose tasks called a body lent through a `transmute`d
+  `*const dyn Fn` under an `RwLock` -- which is the `unsafe` this removes, as
+  #474 removed a lifetime-erased `Runtime` pointer.
+
+  It adds no third `unsafe` module and no third argument. The erasure is one
+  more `transmute` in `src/executor/scope.rs` beside the two already there,
+  `ScopeGraph::erase_work`, generic over the callable's return type so that the
+  static shape and both conditioner shapes of `Work<R>` share the one site; and
+  the module's `# Design` section carries the argument under "A scoped graph",
+  in the three parts the issue asked for. The run is over before the call
+  returns, which is `Executor::corun`'s existing guarantee -- the frame may
+  edit the taskflow on the next line -- and that is *two* waits inside the one
+  call, the anchor's count and then `Arc::get_mut` on the frame's own hold.
+  Nobody still holds a closure, which is enumerated rather than assumed and
+  comes out shorter than #416's: a graph node's body belongs to the graph, so
+  no worker ever drops one, and what has to be ruled out is reaching a node at
+  all -- which needs a `Job`, every `Job` holds a share of the graph's storage,
+  and `Job::finish` drops that share before it yields the count, so the first
+  wait covers the dequeued jobs and the second covers every copy a counter
+  cannot speak for. And the graph is dropped inside the call, by
+  `ScopeGraph::dispose`, which goes through `Taskflow::clear` so that the
+  uniqueness is *checked* at the one moment it matters rather than assumed.
+  `tests/loom_scope_graph.rs` models the pair of waits with five mutations,
+  "return before the join" on each of the three paths a node can take plus one
+  for each wait alone; the two refusals that keep a task from reaching the
+  builder are `compile_fail` doctests on `ScopeGraph` rather than prose.
+
+  **Static and conditioner tasks are in; subflow, module and runtime tasks are
+  declined.** The issue left this to the implementer on the test "in, if the
+  same join covers them at no new argument". A condition or multi-condition
+  task passes it exactly: the body differs from a static one only in its return
+  type, which the one erasure already covers, and nothing about who owns or
+  drops it changes -- so the builder has `emplace`, `emplace_condition` and
+  `emplace_multi_condition`, and a borrowed stage can loop or branch. The other
+  three fail it on both halves. Neither extends what the API is *for*: a
+  subflow's children go through `Subflow`, a `FlowBuilder` whose `emplace` is
+  `'static`, and a module's target is an `Arc<Taskflow>`, so the borrow this
+  call exists to allow stops at the node boundary in both cases. And each
+  brings an argument of its own into a module whose deliverable is a single
+  one -- a subflow's subgraph is joined under its own node by the preemption
+  protocol, a module target carries the "not two runs at once" rule, and a
+  runtime body would hand a borrowing task a scheduler handle with its own
+  reachability question. A consumer that wants any of them composes the other
+  way round, putting a `scope_graph` call inside a subflow or module body,
+  which already works. The builder is deliberately *not* a `FlowBuilder` for a
+  reason beyond scope, too: that trait's `graph_mut` hands out `&mut Graph`,
+  and `mem::take` on one would move nodes whose bodies are erased out of the
+  builder and into a `Graph` the builder closure could return.
+
+  **A `Runtime` form is declined**, and unlike `Scope`'s it does not fall out
+  of the same code. The executor route is one call to the existing
+  `Executor::try_corun`, which is the only place both of corun's waits are
+  made; `Runtime::corun` is the no-argument join of what a body spawned, this
+  port having no `Runtime::corun(target)`, so a `Runtime::scope_graph` would
+  have to go to `corun_graph` directly and rebuild the second wait, the
+  topology and the anchor under the runtime's node. It would also buy a caller
+  nothing: a runtime body runs on a worker, so `executor.scope_graph(..)` is
+  already available to it with an `Arc<Executor>` capture, exactly as
+  `Executor::scope` is.
+
+  **The micro-benchmark the issue mentions is declined here**, not measured
+  and not estimated. Pricing a six-node build-and-corun against
+  `Executor::scope` with four children is a measurement, and this repo's rule
+  for those is that they run alone on a quiet box and land in
+  `BENCHMARKS.md` beside the machine and the load -- which is not something a
+  feature PR can honestly do in passing. The expected size is on the record
+  instead: a graph per call, a fan-out of a few nodes, and a consumer that
+  wants reuse owns its data and uses a `Taskflow`.
+
 ## Observers
 
 - **The observer list is one atomic check on the path with no observers, and a

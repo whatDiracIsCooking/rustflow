@@ -1,7 +1,11 @@
 //! A scoped spawn: [`Runtime::scope`] and [`Executor::scope`] hand their
 //! body a [`Scope`] whose children may borrow from the frame that opened it,
 //! and every one of them is joined -- run to completion, or dropped
-//! unstarted -- before `scope` returns.
+//! unstarted -- before `scope` returns. [`Executor::scope_graph`] is the same
+//! bargain over a *graph*: its builder, a [`ScopeGraph`], emplaces tasks that
+//! may borrow and puts edges between them, and the graph is run by one
+//! [`Executor::corun`] and dropped -- every task's closure with it -- before
+//! the call returns.
 //!
 //! No `//!` provenance line: upstream has no equivalent. `tf::Runtime`'s own
 //! `async` family already lets a body spawn work *under its own node*
@@ -22,6 +26,17 @@
 //! a task group. Failing to do so results in undefined behavior." Here that
 //! join is the one `scope` performs, so the undefined behaviour is not
 //! reachable.
+//!
+//! [`Executor::scope_graph`] has no upstream counterpart by name either, and
+//! the idiom it replaces is upstream's most ordinary one: a `tf::Taskflow` on
+//! the stack, tasks capturing locals by reference (`[&]`), `precede` between
+//! them, and `executor.corun(taskflow)` from a worker before the frame
+//! returns. Keeping those captures alive until the run finishes is the
+//! caller's obligation there, and breaking it is undefined behaviour; the
+//! `'static` bound on [`FlowBuilder::emplace`]
+//! is this port's safe translation of the half the type system cannot see,
+//! and `scope_graph` is the other half -- the same graph, with the join made
+//! by the call.
 //!
 //! # Design
 //!
@@ -100,14 +115,103 @@
 //! scope before the child returns. `tests/loom_scope.rs` models the join itself: the mutation
 //! named in its own doc comment returns from a scope before the wait, and
 //! loom is shown to catch the child it leaves dangling.
+//!
+//! ## A scoped graph
+//!
+//! [`Executor::scope_graph`] erases the same bound on the same grounds, at a
+//! third site: `ScopeGraph::erase_work`, generic over the callable's return
+//! type so that the static shape and the two conditioner shapes of [`Work`]
+//! share one `transmute` rather than taking three. What it is handed to is a
+//! node of a [`Taskflow`] the call owns outright, and what joins is one
+//! [`Executor::try_corun`] of that taskflow on the calling worker. The three
+//! things that has to be true of hold on every path out:
+//!
+//! **The run is over before the call returns.** This is [`Executor::corun`]'s
+//! existing guarantee, stated for the graph this call owns: "a caller that
+//! owns the taskflow may edit it on the next line, no job of the run and no
+//! copy of one holding a share of its storage by then". It is two waits
+//! inside the one call, which the [`corun`](crate::executor::corun) module
+//! docs set out -- the anchor's outstanding count back to zero, and then the
+//! frame's own hold on the storage polled until `Arc::get_mut` calls it
+//! unique.
+//!
+//! **No worker still holds a task's closure after that**, which is the part
+//! to enumerate rather than assume. A graph node's body belongs to the
+//! *graph* and never to the job, so no worker ever drops one:
+//! `WorkerThread::discard_skipped_body` says exactly that, and the
+//! cancellation early-out that drops an async child's body is a no-op for a
+//! graph node. The hazard the scoped *spawn* above had -- a body dropped
+//! after the count its waiter reads -- is therefore not reachable on this
+//! route at all, and what replaces it is the question of who can still
+//! *reach* a node when the corun returns. Reaching one means holding a
+//! `Job`: `WorkerThread::invoke_one` resolves the node through `job.parts()`,
+//! and `Work::invoke` holds the node's own lock for no longer than the call.
+//! Every `Job` owns a share of the graph's storage, and `Job::finish` drops
+//! that share *before* it yields the `Finished` the count is paid from -- an
+//! order its own docs state and its types enforce -- so the anchor reaching
+//! zero already means every job that was dequeued has let the graph go. The
+//! second wait covers the copies no counter can speak for: a job still in a
+//! worker's queue, a continuation kept out of it, a clone parked on a
+//! semaphore, a resumed copy of a preempted node. Each of those is a `Job`
+//! and so holds a share, which makes `Arc::get_mut` answering "unique" the
+//! statement that none of them exists.
+//!
+//! **The graph is dropped inside the call**, including on unwind.
+//! `ScopeGraph::dispose` takes the builder by value and clears it through
+//! [`Taskflow::clear`], which goes through that same `Arc::get_mut`: so the
+//! drop of every node -- every closure, and everything it captured from the
+//! caller's frame -- happens here, on this frame, and the uniqueness above is
+//! *checked* at the one moment it matters rather than assumed. It is called
+//! before the value is handed back and before any payload is re-raised, so
+//! the unwind [`Executor::scope_graph`] starts leaves nothing of the graph
+//! behind it.
+//!
+//! Four paths reach those lines. **Normal completion**: build, corun,
+//! dispose, return the builder's value. **A panic in the builder closure**,
+//! caught by a `catch_unwind` as `Scope::run`'s is, so nothing skips what
+//! follows: nothing is queued until the builder returns, so there is no join
+//! to make and *no task runs at all* -- the one place the graph form parts
+//! from [`Executor::scope`], whose children are already in flight when `f`
+//! fails -- and the tasks already emplaced are dropped by the same
+//! `dispose`. **A panic in a task**: the first payload lands on the corun's
+//! anchor, which cancels the rest of that graph, and the nodes skipped for it
+//! never have their bodies called and are dropped with the graph;
+//! `try_corun` hands the payload back as a value, which is what puts
+//! `dispose` before the `resume_unwind`. **A cancelled run** reaches none of
+//! it: a corun's topology is the one the frame owns, no
+//! [`Canceller`](crate::Canceller) is handed out for it, and cancelling the
+//! outer run does not reach a task that is already running, which the
+//! [`corun`](crate::executor::corun) module's own `# Design` section has. So
+//! the only cancellation a scoped graph sees is the one a failing task of it
+//! starts, which is the path before this one.
+//!
+//! A task cannot reach the builder and add a task borrowing its own locals --
+//! [`std::thread::scope`]'s attack, in the shape a graph could have it -- and
+//! two independent things refuse it. [`ScopeGraph`] is neither [`Send`] nor
+//! [`Sync`], so a task body, which is `Send`, can capture neither a `&` nor a
+//! `&mut` to one however the lifetimes work out; and a body is a bare
+//! `FnMut()` handed nothing, as [`Scope::spawn`]'s is. The lifetimes refuse
+//! it too, which is what also keeps the *builder* from emplacing a body that
+//! borrows a local of its own frame: `'scope` is a free region of the builder
+//! closure, so a borrow of anything that closure declares cannot satisfy the
+//! `+ 'scope` bound a body carries, while a borrow from the frame that opened
+//! the call -- the one this API is for -- can.
+//!
+//! Which node kinds the builder offers, and why the subflow, module and
+//! runtime kinds are not among them, is a decision rather than a soundness
+//! question; `DESIGN.md`'s entry on the scoped graph has it.
+//! `tests/loom_scope_graph.rs` is the model of the join, under the mutation
+//! its own doc comment names.
 
+use core::fmt;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
 
 use crate::executor::corun::CorunError;
 use crate::executor::run_handle::RunError;
-use crate::{Executor, Runtime, TaskGroup};
+use crate::graph::{Handle, Task, Work};
+use crate::{Executor, FlowBuilder, Runtime, TaskGroup, Taskflow};
 
 /// The borrowed-spawn half of [`Runtime::scope`] and [`Executor::scope`]:
 /// every child spawned through one of these is joined before the `scope`
@@ -466,6 +570,413 @@ impl<'scope, 'call, 'rt> Scope<'scope, 'call, 'rt> {
     ) -> Box<dyn for<'a> FnOnce(&mut Runtime<'a>) + Send + 'static> {
         // SAFETY: `Scope::erase`'s erasure over the runtime-shaped body; the
         // justification is identical, and is argued once in the module docs.
+        unsafe { core::mem::transmute(body) }
+    }
+}
+
+/// The builder half of [`Executor::scope_graph`]: a task graph built for one
+/// call, whose tasks may borrow from the frame that opened it and whose edges
+/// that call's run honours.
+///
+/// Tasks are addressed by the [`Task`] index each `emplace` hands back, as a
+/// [`Taskflow`]'s are, and the graph is owned by this value with **no way to
+/// take it out**: no method hands it out, and nothing can stand in for it in
+/// a `mem::replace`, this type having no public constructor and being neither
+/// [`Default`] nor [`Clone`]. The module docs' "A scoped graph" rests on
+/// that, and it is why this is not a [`FlowBuilder`]; `DESIGN.md`'s entry has
+/// the rest of that decision, and why the graph is built per call.
+///
+/// `'scope` bounds what a task may capture, and is deliberately not this
+/// value's own borrow: the builder is handed out as `&mut`, and a task may
+/// capture a borrow outliving both. It is the lifetime the module docs' join
+/// rests on lasting at least as long as the call.
+///
+/// Both halves of what the type refuses are checked here rather than only
+/// asserted. A task may not borrow a local of the frame that *built* it,
+/// which ends while the run is still to come:
+///
+/// ```compile_fail
+/// # use rustflow::Executor;
+/// # fn f(executor: &Executor) {
+/// executor.scope_graph(|g| {
+///     let local = String::from("gone before the graph runs");
+///     g.emplace(|| println!("{}", local.len()));
+/// });
+/// # }
+/// ```
+///
+/// And a task may not capture the builder and add a task borrowing its *own*
+/// locals -- [`std::thread::scope`]'s attack -- which two rules refuse: a
+/// `ScopeGraph` is not [`Send`], and the borrow of `g` could not live for
+/// `'scope` even if it were.
+///
+/// ```compile_fail
+/// # use rustflow::Executor;
+/// # fn f(executor: &Executor) {
+/// executor.scope_graph(|g| {
+///     let builder: &mut rustflow::ScopeGraph<'_> = g;
+///     g.emplace(move || {
+///         let _ = &builder;
+///     });
+/// });
+/// # }
+/// ```
+pub struct ScopeGraph<'scope> {
+    /// The graph being built, and what [`Executor::scope_graph`] coruns. A
+    /// whole [`Taskflow`] rather than a bare [`Graph`](crate::Graph) because
+    /// [`Executor::try_corun`] takes one, and because [`Taskflow::clear`] is
+    /// the uniqueness check `ScopeGraph::dispose` makes.
+    taskflow: Taskflow,
+    /// Invariant over `'scope`, as [`Scope`]'s own marker is and for the
+    /// reason given there.
+    _scope: PhantomData<&'scope mut &'scope ()>,
+    /// Neither [`Send`] nor [`Sync`], which makes "a task cannot capture the
+    /// builder" a claim about traits -- a task body is `Send` -- rather than
+    /// a derivation from the borrow rules, which refuse it as well; the
+    /// module docs have both halves. The marker costs nothing: a scoped
+    /// graph is built, run and dropped on one frame and never crosses a
+    /// thread.
+    _not_shared: PhantomData<*const ()>,
+}
+
+impl Executor {
+    /// Builds a graph on the calling worker, runs it to completion there, and
+    /// drops it -- every task's closure with it -- before returning.
+    ///
+    /// `build` is handed a [`ScopeGraph`] whose tasks may borrow from this
+    /// call's own frame and whose edges the run honours; when it returns, the
+    /// graph is run by one [`Executor::corun`] on this worker, and the call
+    /// returns only once every task has run or been skipped. Upstream's
+    /// everyday stack-`tf::Taskflow`-and-`corun` idiom with the join made
+    /// here rather than left to the caller, and [`Executor::scope`] for work
+    /// with edges in it; the module docs have why the erasure is sound.
+    ///
+    /// The join is a corun, so the hazard [`Executor::corun`] states under
+    /// "Locks held across a corun" applies to it: the calling worker may run
+    /// any ready job on its own stack while it waits, so do not hold a
+    /// blocking lock across this call.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    ///
+    /// use rustflow::Executor;
+    ///
+    /// /// Library code with no `Runtime` in reach, the shape this is for:
+    /// /// one broadcast task, one task per input, one reduce task, every one
+    /// /// of them borrowing from this frame for the length of the call.
+    /// fn staged_sum(executor: &Executor, inputs: &[u64]) -> u64 {
+    ///     let scaled: Vec<AtomicU64> = inputs.iter().map(|_| AtomicU64::new(0)).collect();
+    ///     let factor = AtomicU64::new(0);
+    ///     let mut total = 0u64;
+    ///     // Shared borrows the task closures copy, so each can be `move`.
+    ///     let (factor, scaled) = (&factor, &scaled[..]);
+    ///     executor
+    ///         .scope_graph(|g| {
+    ///             let before = g.emplace(move || factor.store(2, Ordering::Relaxed));
+    ///             g.name(before, "broadcast");
+    ///             let middle: Vec<_> = inputs
+    ///                 .iter()
+    ///                 .zip(scaled)
+    ///                 .map(|(input, slot)| {
+    ///                     g.emplace(move || {
+    ///                         let factor = factor.load(Ordering::Relaxed);
+    ///                         slot.store(input * factor, Ordering::Relaxed);
+    ///                     })
+    ///                 })
+    ///                 .collect();
+    ///             // The one task that writes `total`, so a plain `&mut`
+    ///             // borrow of it is all this stage needs.
+    ///             let after = g.emplace(|| {
+    ///                 total = scaled.iter().map(|slot| slot.load(Ordering::Relaxed)).sum();
+    ///             });
+    ///             g.precede(before, middle.iter().copied());
+    ///             g.succeed(after, middle.iter().copied());
+    ///         })
+    ///         .expect("called from a worker of this executor");
+    ///     // Every task is finished and dropped, so the borrows are over.
+    ///     total
+    /// }
+    ///
+    /// let executor = Arc::new(Executor::new(3));
+    /// let total = executor
+    ///     .spawn({
+    ///         let executor = Arc::clone(&executor);
+    ///         move || staged_sum(&executor, &[1, 2, 3, 4])
+    ///     })
+    ///     .wait()
+    ///     .expect("no task panicked");
+    /// assert_eq!(total, 2 * (1 + 2 + 3 + 4));
+    ///
+    /// // Off a worker there is nothing to corun on, so no scoped graph.
+    /// assert!(executor.scope_graph(|_| ()).is_err());
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics with whichever payload came first: `build`'s own panic, or the
+    /// first panic among the tasks -- in both cases only once the graph and
+    /// every closure in it have been dropped, and through
+    /// [`std::panic::resume_unwind`] so the payload keeps its identity. A
+    /// task's panic leaves the tasks that have not started dropped rather
+    /// than run, and a panic in `build` leaves the graph unscheduled, so no
+    /// task of it runs at all; the module docs have both paths in full.
+    ///
+    /// # Errors
+    ///
+    /// [`CorunError::NotAWorker`] if the calling thread is not a worker of
+    /// this executor, [`Executor::corun`]'s one error; `build` is not called.
+    pub fn scope_graph<'scope, F, R>(&self, build: F) -> Result<R, CorunError>
+    where
+        F: FnOnce(&mut ScopeGraph<'scope>) -> R,
+    {
+        // Refused before `build` is called at all, as `Executor::scope`
+        // refuses before `f`: a caller off a worker gets the error and not a
+        // graph it has no way to run.
+        if self.this_worker_id().is_none() {
+            return Err(CorunError::NotAWorker);
+        }
+
+        let mut graph = ScopeGraph::new();
+
+        // `AssertUnwindSafe` for `Scope::run`'s reason, and the catch is what
+        // keeps a panicking `build` from skipping the two lines below it.
+        let built = panic::catch_unwind(AssertUnwindSafe(|| build(&mut graph)));
+
+        // Nothing is queued until `build` has returned, so a `build` that
+        // panicked leaves a graph no worker has ever seen: there is nothing to
+        // join, and the tasks it did emplace are dropped below without running.
+        let ran = if built.is_ok() {
+            self.try_corun(graph.taskflow())
+        } else {
+            Ok(())
+        };
+
+        // Before the value is handed back and before any payload is re-raised:
+        // every task's closure, and everything it captured from the caller's
+        // frame, is dropped here.
+        graph.dispose();
+
+        match built {
+            Err(payload) => panic::resume_unwind(payload),
+            Ok(value) => match ran {
+                Ok(()) => Ok(value),
+                // `try_corun` rather than `corun` above is what put the drop
+                // before this unwind.
+                Err(CorunError::Run(RunError::Panicked(payload))) => panic::resume_unwind(payload),
+                // Unreachable, the worker check above being the only way a
+                // corun of a graph nobody else can name fails otherwise.
+                Err(error) => Err(error),
+            },
+        }
+    }
+}
+
+impl<'scope> ScopeGraph<'scope> {
+    /// An empty, unnamed graph.
+    fn new() -> Self {
+        Self {
+            taskflow: Taskflow::new(),
+            _scope: PhantomData,
+            _not_shared: PhantomData,
+        }
+    }
+
+    /// Creates a static task running `callable`, and returns its handle.
+    ///
+    /// [`FlowBuilder::emplace`] with the one difference this builder exists
+    /// for: `callable` is `FnMut() + Send + 'scope` rather than `'static`, so
+    /// it may capture a borrow of the frame that opened this scope instead of
+    /// only owning what it needs.
+    pub fn emplace<C>(&mut self, callable: C) -> Task
+    where
+        C: FnMut() + Send + 'scope,
+    {
+        let work = Work::from_boxed(Self::erase_work(Box::new(callable)));
+        self.taskflow.graph_mut().add_node(Handle::Static(work))
+    }
+
+    /// Creates a condition task running `callable`, and returns its handle.
+    ///
+    /// [`FlowBuilder::emplace_condition`] over a borrowing body, which is
+    /// where the `i32` it returns and the weak dependency on a conditioner
+    /// are stated. A cycle through a conditioner is as usable here as in a
+    /// [`Taskflow`], and as much the caller's job to leave: the join waits
+    /// for the graph to finish, not for a bound on how long it takes.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    ///
+    /// use rustflow::Executor;
+    ///
+    /// let executor = Arc::new(Executor::new(2));
+    /// let rounds = executor
+    ///     .spawn({
+    ///         let executor = Arc::clone(&executor);
+    ///         move || {
+    ///             // A local of this task's own frame, borrowed by two tasks
+    ///             // of the graph below rather than put behind an `Arc`.
+    ///             let rounds = AtomicUsize::new(0);
+    ///             executor
+    ///                 .scope_graph(|g| {
+    ///                     let init = g.emplace(|| ());
+    ///                     // Successor 0 is itself, so 0 goes round again;
+    ///                     // 1 is `done`, which leaves the cycle.
+    ///                     let again =
+    ///                         g.emplace_condition(|| {
+    ///                             i32::from(rounds.fetch_add(1, Ordering::Relaxed) >= 2)
+    ///                         });
+    ///                     let done = g.emplace(|| ());
+    ///                     g.precede(init, [again]);
+    ///                     g.precede(again, [again, done]);
+    ///                 })
+    ///                 .expect("called from a worker");
+    ///             rounds.load(Ordering::Relaxed)
+    ///         }
+    ///     })
+    ///     .wait()
+    ///     .expect("no task panicked");
+    /// assert_eq!(rounds, 3);
+    /// ```
+    pub fn emplace_condition<C>(&mut self, callable: C) -> Task
+    where
+        C: FnMut() -> i32 + Send + 'scope,
+    {
+        let work = Work::from_boxed(Self::erase_work(Box::new(callable)));
+        self.taskflow.graph_mut().add_node(Handle::Condition(work))
+    }
+
+    /// Creates a multi-condition task running `callable`, and returns its
+    /// handle.
+    ///
+    /// [`FlowBuilder::emplace_multi_condition`] over a borrowing body: where
+    /// [`ScopeGraph::emplace_condition`] names one successor, this names as
+    /// many as it likes under the same per-index rule.
+    pub fn emplace_multi_condition<C>(&mut self, callable: C) -> Task
+    where
+        C: FnMut() -> Vec<i32> + Send + 'scope,
+    {
+        let work = Work::from_boxed(Self::erase_work(Box::new(callable)));
+        self.taskflow
+            .graph_mut()
+            .add_node(Handle::MultiCondition(work))
+    }
+
+    /// Names `task`, which observers and the Chrome trace read and the DOT
+    /// dump labels: [`TaskMut::name`](crate::TaskMut::name), as a call of its
+    /// own because a handle here is the [`Task`] index rather than a borrow to
+    /// chain off.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `task` does not address a task of this graph.
+    pub fn name(&mut self, task: Task, name: impl Into<String>) {
+        self.taskflow.task(task).name(name);
+    }
+
+    /// Makes `task` a dependency of every task in `successors`:
+    /// [`TaskMut::precede`](crate::TaskMut::precede).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any handle does not address a task of this graph.
+    pub fn precede(&mut self, task: Task, successors: impl IntoIterator<Item = Task>) {
+        self.taskflow.task(task).precede(successors);
+    }
+
+    /// Makes every task in `predecessors` a dependency of `task`:
+    /// [`TaskMut::succeed`](crate::TaskMut::succeed).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any handle does not address a task of this graph.
+    pub fn succeed(&mut self, task: Task, predecessors: impl IntoIterator<Item = Task>) {
+        self.taskflow.task(task).succeed(predecessors);
+    }
+
+    /// Adds a dependency between each adjacent pair of `tasks`, so that
+    /// `[a, b, c]` becomes `a -> b -> c`: [`FlowBuilder::linearize`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if any handle does not address a task of this graph.
+    pub fn linearize(&mut self, tasks: impl IntoIterator<Item = Task>) {
+        self.taskflow.linearize(tasks);
+    }
+
+    /// Names the graph itself, which is the label of the cluster
+    /// [`ScopeGraph::dump`] writes: [`Taskflow::set_name`]. Nothing in the run
+    /// reads it.
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        self.taskflow.set_name(name);
+    }
+
+    /// Dumps the graph as a Graphviz DOT document: [`Taskflow::dump`], so that
+    /// a consumer can show one call's inner graph as a cluster of its own.
+    ///
+    /// Callable at any point while the graph is being built, which is before
+    /// it runs -- the builder is the only place a value of this type can be
+    /// reached from.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the formatting machinery fails, which writing to a `String`
+    /// cannot do.
+    #[must_use]
+    pub fn dump(&self) -> String {
+        self.taskflow.dump()
+    }
+
+    /// Dumps the graph as Graphviz DOT into an existing writer:
+    /// [`Taskflow::dump_into`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error the writer returns.
+    pub fn dump_into(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        self.taskflow.dump_into(out)
+    }
+
+    /// The graph to corun, borrowed for that one call.
+    fn taskflow(&self) -> &Taskflow {
+        &self.taskflow
+    }
+
+    /// Drops every task of this graph, and so every closure in it, on the
+    /// frame that built it.
+    ///
+    /// [`Taskflow::clear`] goes through `Arc::get_mut`, which makes this the
+    /// check as well as the drop: it refuses unless this frame holds the last
+    /// share of the graph, which is what [`Executor::corun`] promises of the
+    /// line after it returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a job of the graph's run still holds a share of it, which
+    /// would mean the corun returned early -- a scheduler defect, not
+    /// anything a caller can cause.
+    fn dispose(mut self) {
+        self.taskflow.clear();
+    }
+
+    /// Erases `body`'s `'scope` bound to `'static`, so that [`Work`] will
+    /// take it. Generic over the return type, so the static shape and the two
+    /// conditioner shapes of a work handle share this one site; an associated
+    /// function of [`ScopeGraph`] rather than a free one, so the `'scope` it
+    /// erases is always a scoped graph's own -- one that some `scope_graph`
+    /// call joins and drops before it ends.
+    fn erase_work<R>(
+        body: Box<dyn FnMut() -> R + Send + 'scope>,
+    ) -> Box<dyn FnMut() -> R + Send + 'static> {
+        // SAFETY: the two boxed trait object types have the same layout -- a
+        // lifetime bound carries no runtime representation -- so nothing
+        // about the value itself changes, exactly as in `Scope::erase`. The
+        // erased bound never has to be true on its own: `scope_graph` does
+        // not return, and so does not let the real `'scope` end, until the
+        // graph holding this body has been run to completion and dropped,
+        // which the module docs' "A scoped graph" section argues on each of
+        // its four paths.
         unsafe { core::mem::transmute(body) }
     }
 }

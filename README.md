@@ -241,7 +241,7 @@ alone, for the reason under "What is not ported".
   second time pinned to two cores with `taskset -c 0,1`, which is how most of
   the lifecycle races this port closed were found; a `coverage` job on every
   pull request, publishing the per-file table and the listing of every function
-  the suite never executed; and weekly, the nine `loom` models under
+  the suite never executed; and weekly, the ten `loom` models under
   `tests/loom_*.rs` and a `miri` job on a date-pinned nightly — the unit tests
   of three modules whose discipline the type system is not checking, then a
   four-case executor lifecycle witness set at two workers, which is the only
@@ -425,7 +425,7 @@ keep the same split:
   default build stays at those two.
 - **Dev** dependencies need only be useful: `loom` for the lock-free parts
   and for the cross-thread rules a machine-checked model states better than
-  a paragraph (nine models under `tests/loom_*.rs`, each named in
+  a paragraph (ten models under `tests/loom_*.rs`, each named in
   [`docs/development.md`](docs/development.md)), `criterion` for the ported
   benchmarks, `rayon` as the baseline those benchmarks compare against, in
   the role TBB plays upstream, and `proptest` for the generated inputs
