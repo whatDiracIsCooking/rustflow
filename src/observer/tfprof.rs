@@ -772,4 +772,36 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), OBSERVED_TASK_TYPES.len());
     }
+
+    /// `avg_utilization_pct` answers zero for the two degenerate inputs its
+    /// own guard names -- an observation window of no length, and an
+    /// executor with no workers -- rather than dividing by either.
+    ///
+    /// The `wsum` is non-empty in both halves, which is what makes the case
+    /// about the guard rather than about an empty fold: a body reached with
+    /// either divisor at zero divides by it. Neither input arrives from
+    /// [`TfProfObserver::summary`], which floors the window at one
+    /// microsecond and returns before this call when the timeline has no
+    /// workers, so this is the function's own contract read directly.
+    #[test]
+    fn average_utilisation_is_zero_when_there_is_nothing_to_divide_by() {
+        let wsum = [WorkerSummary {
+            id: 0,
+            count: 1,
+            busy_us: 5,
+            idle_us: 0,
+            min_span: 5,
+            max_span: 5,
+        }];
+        assert_eq!(
+            avg_utilization_pct(&wsum, 0, 1),
+            0,
+            "an observation window of no length"
+        );
+        assert_eq!(
+            avg_utilization_pct(&wsum, 1, 0),
+            0,
+            "an executor with no workers"
+        );
+    }
 }

@@ -92,6 +92,26 @@ what the Miri lane costs -- are in [`docs/development.md`](docs/development.md)
 under "What the suite is held to", this file keeping the decisions rather than
 the numbers.
 
+**Decisions taken in M14**, the mutation-coverage milestone, are all in
+"Documentation and tooling" and are of three kinds. The list of mutants no
+test should kill (#309) gains #477's twenty-two patterns, #479's seven and
+#481's three; #478's and #480's runs extend that same entry without adding a
+pattern at all, the absence being each one's finding, so a reader who looks
+there for a `src/pipeline/` or an `algorithm/mod.rs` line and finds none
+should read it as measured rather than as unmeasured. One method finding sits
+beside the list and widens #433's rule from "while" to "after": the gate must
+not be run in a `CARGO_TARGET_DIR` a `cargo mutants` sweep has written to
+(#478, reproduced from the opposite direction by #480). And the milestone's
+one **decline** closes the section -- the handle and builder surface, 209
+mutants over seven files, with its argument and what would reopen it (#481).
+Five runs and 930 mutants later, **none of them found a bug in the port**:
+every finding was a defect in a test, in an instrument or in the method, most
+often a case that asserted a bound where the port promises a value. The
+measured figures -- which files have been mutated and when, which are
+declined, and the state of the coverage lane after it -- are in
+[`docs/development.md`](docs/development.md) under "What the suite is held
+to", this file keeping the decisions rather than the numbers.
+
 The entries are grouped by the part of the port they decide rather than by the
 milestone that decided them; each still names its issue, which is where the
 order they were taken in is recorded.
@@ -3958,6 +3978,243 @@ the next pass does not answer them a fourth way (issues #129, #130, #133,
   hazard as a false *red*, and the two new cases failing against that mutant
   and passing in an emptied directory is incidentally the clearest evidence
   that they kill it.
+
+  **#481's run over `src/observer/` adds three entries to that list, and
+  every other survivor it has is a figure the output prints.**
+  `src/observer/{tfprof,mod,timeline,chrome}.rs` generate **164** mutants, of
+  which 90 are caught, **37 are missed**, 1 times out and 36 are unviable,
+  over the two targets that own the four files. The unfiltered
+  re-measurement of all 38 non-caught mutants over the whole suite at
+  `--timeout 300` -- fifteen times that baseline's own 20 s test phase --
+  moves three verdicts and leaves the timeout where it was. All 38 are owed a
+  disposition: **thirty-four get one of the eight cases this run's own PR
+  adds or widens, three are mutants no test should kill, and one is
+  detection.** The after-run reports **0 missed of 161**.
+
+  **What makes this area its own is the issue's framing holding up rather
+  than a finding of the run.** An observer produces a *reported figure*, so a
+  survivor here is a wrong number in a profile rather than a wrong execution,
+  and every one of the 37 is a figure the dump or the report prints: a worker
+  id, a span, an average, a percentage, a packed type byte, a wall-clock
+  origin, the escape of a control character. What they have in common is one
+  shape, and it is #477's `choose_pivot` and #479's three `Runtime` methods
+  in a third place -- **the case that exercised the path asserted a bound
+  where the port promises a value.**
+  `chrome_observer_dumps_a_valid_trace` asserts that every event's `tid` is
+  *below* the worker count, which `WorkerView::id -> 0` satisfies;
+  `tfprof_observer_dumps_a_valid_block` asserts the same of every segment's
+  worker and resolves every name out of the string table, reading straight
+  past the type byte and the origin that sit between them; and
+  `tfprof_observer_summary_reports_counts_by_type_and_worker` asserts the
+  `Count` column of both of the summary's tables and no other column of
+  either, so of the forty-odd figures a summary prints, two counts were the
+  whole of what any case had read. The dispositions are therefore mostly one
+  move: read each figure back out and check it against the other figures the
+  same report prints, and against the durations the bodies actually took --
+  `tfprof_summary_reports_the_spans_it_measured` over three tasks of three
+  lengths on a single worker, where `Avg` is `Total` over `Count` and
+  `Util%` is `Busy` over `Wall`, and
+  `the_overview_averages_every_workers_own_utilisation` over four workers,
+  which is what tells a sum divided by the worker count from a sum
+  multiplied by it.
+
+  **The first attempt at that case needed a third task, and why is worth a
+  line.** `Min` and `Max` are each kept by
+  `if count == 0 { span } else { min_span.min(span) }`, whose first branch
+  takes the span as it stands -- so a mutant that reaches that branch when it
+  should not reports the *last* span it saw. Over a chain of two the last span
+  is the correct answer for one of the two columns whichever order they run
+  in, which is why the first after-run came back with the `Min` mutant of both
+  `TaskSummary::update` and `summary`'s own per-worker loop still missed while
+  their `Max` twins were caught. Three tasks with the middle length **last**
+  is what separates them: the minimum and the maximum are then both behind the
+  last task, and neither column can be reached by taking the wrong branch.
+  A case that has to be ordered to say what it means is the shape this series
+  keeps finding, and the after-run is what found it.
+
+  **The three mutants no test should kill are two shapes this list already
+  has.** Two are `|`s over disjoint bit fields: the `.tfp` segment byte's
+  `(type_code << 5) | (name_len & 0x1F)` over the byte's upper 3 bits and its
+  lower 5, and LEB128's continuation bit `low_bits | 0x80` over a `low_bits`
+  masked to `0x7F`. `^` builds the same byte in both, which is #274's two
+  `claim_panic` entries in a fifth and a sixth instance. The third is a guard
+  already true on every path that reaches it: `summary` prints its task-type
+  table under `type_summaries.values().any(|t| t.count > 0)`, and
+  `TaskSummary::update` is the only writer of that map and never leaves a
+  `count` at zero, so `>= 0` for `> 0` is true exactly where `> 0` is -- and
+  false with it on the one state where the map is empty, which `summary` has
+  returned from two branches earlier. Each group's control comes with it: the
+  `&` mutant of both `|`s and the `==` and `<` mutants of the comparison are
+  different programs and all four are caught, the first two by the type code
+  and the name length both reading zero and by the varint round trip at 128
+  and above.
+
+  **Two of the three verdicts the re-measurement moved are one finding, and
+  it is #434's kill-that-depends-on-a-race in a new place.**
+  `WorkerView::id -> 0` is missed by the filtered selection and caught by the
+  whole suite with nothing about the mutant differing between the two runs,
+  and what kills it is a case the filtered run also ran and also passed:
+  `tfprof_observer_dumps_a_valid_block`'s closing assertion that every
+  segment landed at level 0. An observer whose `id` answers a constant
+  funnels three workers' `on_entry` and `on_exit` into one slot of the
+  timeline's begin stack, so a pop can find a sibling's begin underneath it
+  and report a level of 1 -- and whether it does is whether two of the three
+  overlapped, which a busier box is what decided. Its `-> 1` sibling, the
+  same program one slot along, is missed by both runs. So the kill exists and
+  the pin does not, which is #477's disposition for the one survivor of its
+  own run with a consequence:
+  `every_hook_is_told_the_id_of_the_worker_it_runs_on` reads the id itself,
+  over a run whose bodies hold every worker in a dispatch at once so that the
+  ids reported are exactly `0..W` on exactly `W` threads.
+
+  The third moved verdict is a kill from a suite that owns none of these
+  files and did not mean to make it. `write_json_escaped`'s
+  control-character arm read with `<=` or `==` escapes the space at `0x20`,
+  and `tests/executor_scope.rs`'s
+  `a_named_scoped_child_is_seen_by_the_chrome_observer` asserts that
+  `"name":"executor scoped child"` appears in the trace verbatim -- four task
+  names with spaces in them, in a case written for `Executor::scope` rather
+  than for an escape table. The `match guard ... with false` mutant of the
+  same arm leaves the space alone and survives even there, which is this
+  group's control and says what that suite pins: the space, not the arm. So
+  the arm is owed an assertion of its own, and it is the widening of the unit
+  case in `chrome.rs` whose name already claimed control characters and whose
+  only control characters were the two that have an escape of their own.
+
+  **A case whose rendezvous a cancelled run can break reports detection
+  where there was a kill, and the after-run is what showed it.** Two of the
+  cases this PR adds hold one task in flight on every worker at once, which
+  needs a handshake between the bodies; written against the shared
+  `spin_until`, whose deadline is two minutes and whose give-up is an
+  assertion, they turned every mutant that *cancels the run* into a
+  120-second wait -- a hook replaced by `()` leaves `Timeline::on_exit`
+  popping an empty begin stack, the panic is recorded, the run is cancelled,
+  and the siblings the first body is waiting for are never scheduled. Six
+  other cases in the same binary failed on `set_up -> ()` with the assertion
+  in the log, so the kill was never in doubt; what the mutant was *reported*
+  as was `TIMEOUT`, because libtest prints no `test result` line while one
+  case is stuck. That is #478's "CAUGHT and TIMEOUT are one verdict when a
+  sibling case hangs" arriving from the test's side rather than the tool's,
+  and the fix is the shape `tests/basics.rs` already had for it: a ten-second
+  give-up folded into the predicate, so the wait ends and the assertions after
+  the run are the diagnostic. A rendezvous between task bodies needs its own
+  bound whenever a mutant -- or a defect -- can stop one end from arriving.
+
+  **The one timeout is detection, and the suite that detects it is this
+  module's own.** `write_varint`'s `if v == 0 { break }` read as `!=` never
+  leaves the loop on `v == 0`, which is the first value
+  `varint_round_trips_through_a_hand_rolled_reader` hands it, so the writer
+  emits a zero byte for ever. Re-run alone and unfiltered at `--timeout 300`
+  it still hangs.
+
+  **The 36 unviable are one fact about `MutexGuard` and three more about one
+  type each.** Thirty-three of them are the three methods that hand back a
+  `MutexGuard` -- `ObserverList::lock`, `Timeline::lock` and
+  `Timeline::workers`, whose item is one -- and `std::sync::MutexGuard` has
+  no public constructor at all, so none of `::new()`, `::from(..)` or
+  `::from_iter(..)` compiles. The other three are one each of `TaskType`,
+  `Instant` and `Arc<dyn Observer>` having no `Default`. That is #434's,
+  #478's and #479's shape for a type with no constructible `Default` in a
+  fourth place, and here it is where the line between "no test should kill
+  it" and "no test could" falls on the second side: a lock accessor is
+  answered by a missing constructor rather than by a case. They also correct
+  one clause of the entry above: `cargo mutants` 27.1.0 wrote **no**
+  `UNVIABLE` line to a non-tty stdout for any of these 36, so what that
+  stream carries is MISSED and TIMEOUT alone, which is one more reason the
+  list to read is `outcomes.json`.
+
+  **`timeline.rs` has no survivor among the eight mutants of it that
+  compile**, which is #478's finding and #479's `index_range.rs` in a third
+  place. Twenty-seven of its thirty-five are the `MutexGuard` fact above;
+  the eight that remain are all caught, because the module's own three cases
+  pin the values it computes -- the nesting level left after a pop, the
+  pairing of an exit with its own entry, and that `clear` empties the begin
+  stack as well as the store -- and both observers' `on_entry` and `on_exit`
+  go through it on every case in `tests/observers.rs`. A reader who looks for
+  a `timeline.rs` line in `.cargo/mutants.toml` and finds none should read
+  that as measured rather than as unmeasured.
+
+- **The handle and builder surface is not mutated, and this is the argument
+  rather than the assertion** (issue #481, 2026-12-08).
+
+  `src/task.rs` (62 mutants), `src/dump.rs` (48), `src/taskflow.rs` (30),
+  `src/subflow.rs` (25), `src/flow_builder.rs` (19), `src/async_task.rs` (19)
+  and `src/runtime.rs` (6) -- **209 mutants, 8.5% of the 2456 this tree
+  generates** -- are the one area the mutation milestone ranked and did not
+  run. A decline is a decision and needs its reasons written down beside the
+  runs, because the alternative is a reader who cannot tell "measured and
+  clean" from "never measured", which is the same confusion #478's absent
+  `mutants.toml` line was recorded to prevent.
+
+  **What these seven files are.** Six of the seven are delegation.
+  `TaskRef`'s fifteen query methods and `TaskMut`'s nineteen editing ones
+  reach through the graph the handle borrows --
+  `self.graph.node(self.task).name()`, `self.graph.add_edge(self.task, ..)`
+  -- and
+  the handful of the thirty-four that compute rather than forward are
+  `num_strong_dependencies`' subtraction, `num_weak_dependencies`' filter
+  over predecessor kinds, `is_empty`'s three-clause test, `hash_value`, and
+  the typed `Any` round trip of `data`, `data_mut` and `take_data`.
+  `FlowBuilder`'s own doc comment
+  states the shape outright: two required methods, `graph` and `graph_mut`,
+  with "every other method is provided", each provided one a single
+  `self.graph_mut().add_node(..)`. And `Taskflow`, `Subflow`, `Runtime` and
+  `AsyncTask` are the outer halves of types whose bodies live in
+  `src/executor/` -- nine, six, three and six public methods between them,
+  against the 2754 lines of `src/executor/{subflow,runtime}.rs` that do the
+  work. The cores they reach into are the measured ones: `src/graph/`'s
+  208 mutants and `algorithm/partitioner.rs`'s 189 by #274, `src/executor/`'s
+  966 by #430, #432, #433 and #434, the rest of `src/algorithm/`'s 664 and
+  `src/pipeline/`'s 102 by this milestone, and `src/observer/`'s 164 by this
+  run. A mutant on a delegating line is a mutant on a call those suites
+  already drive end to end from the other side.
+
+  **Why that is the lowest prior of the five areas this milestone ranked,
+  stated as a prediction rather than as a preference.** Nine runs since #430
+  have driven 1896 mutants -- #430's 232, #432's 227, #433's 220, #434's 287,
+  #477's 254, #478's 102, #479's 305, #480's 105 and #481's 164 -- and #274's
+  before them, and **none of the ten found a bug in the port**. Every finding
+  they did produce was a defect in a test, an instrument or the method, and
+  every one was in *dense* logic: pdqsort's bad-partition budget and its
+  pivot sample (#477), the index clamp and the fifth partitioner family
+  (#479), the serial short-circuit in six entry points (#480), an observer's
+  own reported figures (#481). The two executor bugs this repo has found by
+  any method, #304 and #320, were both in the scheduler, and the one
+  performance regression it has found, #412's corun predicate, was in a
+  search loop. Nothing in the series was found on a surface whose body is one
+  call -- and #480 is the closest thing to a test of that, because it ran the
+  thinnest files in `src/algorithm/` on purpose: `mod.rs` came back clean,
+  and its nine survivors were all in the one expression in that family that
+  computes something, the serial short-circuit, rather than in any of the
+  thirty wrapper methods, whose mutants did not compile for want of a
+  `Default` on `Task`. That last part is also what a run over `task.rs` would
+  partly meet, `Task` being the return type of much of this surface too.
+
+  **`dump.rs` is the part of the group a later pass should reconsider first**,
+  and it is the member that does not fit the argument above. It is 1032 lines
+  that *compute* rather than delegate: a Graphviz document with nested
+  clusters, a visited set keyed by graph identity that makes a target composed
+  twice dump once, an identifier substitution (`p<index>`,
+  `cluster_p<graph id>`, `p1_0` against `p0_sub_0`) this port had to invent
+  because upstream prints addresses, and a one-line `TaskRef::dump` beside
+  it. It is the only file here whose output a test can get subtly wrong and
+  still read plausibly, and its count moved **44 to 48** with #470's
+  `Task::dump`, which is the group's only recent growth. What holds it here
+  rather than in a run is `tests/dump.rs`: 46 cases that assert the document
+  itself, line for line, against upstream's own format -- which is the shape
+  of assertion #478's pipeline suites had when that run came back with zero
+  survivors, and the opposite of the bound-not-value shape every one of
+  #481's 37 survivors turned out to have.
+
+  **What reopens this.** Any of four things, and the first two are cheap to
+  notice: a `dump.rs` defect found by any other means, which would falsify
+  the paragraph above directly; a handle or builder method that stops
+  delegating and grows logic of its own, the handful named two paragraphs up
+  being the ones already closest to it; a re-pin that moves
+  upstream's `task.hpp` or `taskflow.hpp` enough to re-translate either;
+  or simply a run, `dump.rs` first, once there is a milestone with the box
+  to itself and nothing with a higher prior left -- which after this one
+  there is not.
 
 - **Four API-shape questions the friction log left open are all "keep", and
   the reasons are here rather than in code** (issue #260).

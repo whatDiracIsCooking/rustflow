@@ -10,12 +10,22 @@
 //! [`rustflow::Executor::spawn`]ed or
 //! [`rustflow::Executor::silent_async`]ed body is the fifth kind, `async`,
 //! run outside any graph.
+//!
+//! The cases under "The figures the two observers report" are a second
+//! reading of the same surface and are kept apart from the rest for it: what
+//! an observer produces is a *reported figure*, so they assert the content of
+//! what it emitted -- a worker id, a span, an average, a percentage, a packed
+//! type byte, a wall-clock origin -- rather than a bound on it. The cases
+//! above them check the shape of a dump and the counts in it, which a figure
+//! that came out wrong can still satisfy.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustflow::Executor;
 use rustflow::Semaphore;
@@ -28,8 +38,11 @@ use rustflow::prelude::*;
 mod common;
 #[path = "common/panics.rs"]
 mod panics;
+#[path = "common/spin.rs"]
+mod spin;
 
 use panics::assert_panicked_with;
+use spin::spin_until;
 
 /// Counts [`Observer::set_up`], [`Observer::on_entry`] and
 /// [`Observer::on_exit`], and nothing about the views each call is handed:
@@ -633,6 +646,17 @@ struct DecodedSegment {
     worker: u32,
     level: u32,
     name: String,
+    /// The upper 3 bits of the type/name-length byte: the code the format
+    /// packs the task's kind into.
+    type_code: u8,
+}
+
+/// A decoded [`TfProfObserver::dump`] block: the two values its header
+/// carries beside the two lengths, and the segments that follow.
+struct DecodedBlock {
+    uid: u64,
+    origin_us: u64,
+    segments: Vec<DecodedSegment>,
 }
 
 /// Parses `bytes` -- a full [`TfProfObserver::dump`] block -- into its
@@ -641,10 +665,10 @@ struct DecodedSegment {
 /// of bytes the string table occupies, every `(worker, level)` block's
 /// `num_segs` accounts for exactly that many segments, and nothing is left
 /// over at the end of the buffer.
-fn parse_tfp_block(bytes: &[u8]) -> (u64, Vec<DecodedSegment>) {
+fn parse_tfp_block(bytes: &[u8]) -> DecodedBlock {
     let mut reader = TfpReader::new(bytes);
     let uid = reader.u64();
-    let _origin_us = reader.u64();
+    let origin_us = reader.u64();
     let str_table_len = reader.u32();
     let num_wl = reader.u32();
 
@@ -681,6 +705,7 @@ fn parse_tfp_block(bytes: &[u8]) -> (u64, Vec<DecodedSegment>) {
                 worker,
                 level,
                 name,
+                type_code: packed >> 5,
             });
         }
     }
@@ -691,7 +716,11 @@ fn parse_tfp_block(bytes: &[u8]) -> (u64, Vec<DecodedSegment>) {
         "a dump must have nothing left over after its last segment"
     );
 
-    (uid, segments)
+    DecodedBlock {
+        uid,
+        origin_us,
+        segments,
+    }
 }
 
 /// [`TfProfObserver`] records one segment per dispatch and dumps them as
@@ -721,7 +750,7 @@ fn tfprof_observer_dumps_a_valid_block() {
         .dump(&mut dump)
         .expect("writing to a Vec never fails");
 
-    let (_uid, segments) = parse_tfp_block(&dump);
+    let segments = parse_tfp_block(&dump).segments;
     assert_eq!(
         segments.len(),
         dispatched,
@@ -779,11 +808,13 @@ fn tfprof_observer_summary_reports_counts_by_type_and_worker() {
     expected_type_counts.insert("subflow", 1u64);
     expected_type_counts.insert("runtime", 1u64);
 
+    let rows = type_rows(&report);
     for (type_name, expected_count) in &expected_type_counts {
-        let count = type_row_count(&report, type_name)
+        let row = rows
+            .get(*type_name)
             .unwrap_or_else(|| panic!("summary has no row for task type {type_name:?}:\n{report}"));
         assert_eq!(
-            count, *expected_count,
+            row.count, *expected_count,
             "task type {type_name:?} has the wrong count in:\n{report}"
         );
     }
@@ -791,12 +822,9 @@ fn tfprof_observer_summary_reports_counts_by_type_and_worker() {
     let total_by_type: u64 = expected_type_counts.values().sum();
     assert_eq!(total_by_type, u64::try_from(dispatched).unwrap());
 
-    let worker_counts = worker_row_counts(&report);
-    assert!(
-        !worker_counts.is_empty(),
-        "summary has no worker rows:\n{report}"
-    );
-    let total_by_worker: u64 = worker_counts.iter().sum();
+    let workers = worker_rows(&report);
+    assert!(!workers.is_empty(), "summary has no worker rows:\n{report}");
+    let total_by_worker: u64 = workers.iter().map(|worker| worker.tasks).sum();
     assert_eq!(
         total_by_worker,
         u64::try_from(dispatched).unwrap(),
@@ -804,33 +832,168 @@ fn tfprof_observer_summary_reports_counts_by_type_and_worker() {
     );
 }
 
-/// Finds the `[Aggregate Task Statistics]` row for `type_name` -- its first
-/// whitespace-separated field -- and returns its `Count` column, the
-/// second field.
-fn type_row_count(report: &str, type_name: &str) -> Option<u64> {
-    report.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        if fields.next()? != type_name {
-            return None;
-        }
-        fields.next()?.parse().ok()
-    })
+// ----------------------------------------------------------------------------
+// Reading `TfProfObserver::summary`'s own figures back out of the report
+// ----------------------------------------------------------------------------
+
+/// The overview line's four figures: `Wall`, `Workers`, `Tasks` and
+/// `Avg Utilization`, which is everything the first line of a summary
+/// carries beside the observer's id.
+struct Overview {
+    wall_us: u64,
+    workers: usize,
+    tasks: u64,
+    avg_util_pct: u64,
 }
 
-/// Returns every `[Worker Utilization]` row's `Tasks` column, the second
-/// whitespace-separated field of a row whose first field parses as a plain
-/// worker id -- which the header, the rules and the `Total` row's "Total"
-/// label all fail to do, leaving only the data rows.
-fn worker_row_counts(report: &str) -> Vec<u64> {
+/// One `[Aggregate Task Statistics]` row: the five figures
+/// [`TfProfObserver::summary`] writes for a task type that ran at all.
+struct TypeRow {
+    count: u64,
+    total_us: u64,
+    avg_us: u64,
+    min_us: u64,
+    max_us: u64,
+}
+
+/// One `[Worker Utilization]` data row -- the `Total` line excluded, which
+/// [`total_row`] reads instead.
+struct WorkerRow {
+    id: usize,
+    tasks: u64,
+    busy_us: u64,
+    idle_us: u64,
+    avg_us: u64,
+    min_us: u64,
+    max_us: u64,
+    util_pct: u64,
+}
+
+/// The `Total` line of `[Worker Utilization]`: four figures rather than
+/// eight, its `Avg`, `Min` and `Max` columns being blank and so collapsing
+/// under `split_whitespace`.
+struct TotalRow {
+    tasks: u64,
+    busy_us: u64,
+    idle_us: u64,
+    util_pct: u64,
+}
+
+/// Reads the overview line, whose fields are `|`-separated `key: value`
+/// pairs. Hand-rolled for the same reason [`parse_trace_events`] is: the
+/// shape is this module's own and fixed.
+fn overview(report: &str) -> Overview {
+    let line = report
+        .lines()
+        .find(|line| line.contains("Avg Utilization:"))
+        .unwrap_or_else(|| panic!("no overview line in:\n{report}"));
+    let value = |key: &str| -> u64 {
+        let field = line
+            .split('|')
+            .find(|field| field.trim_start().starts_with(key))
+            .unwrap_or_else(|| panic!("no {key:?} field in {line:?}"));
+        field
+            .split(':')
+            .nth(1)
+            .unwrap_or_else(|| panic!("{key:?} carries no value in {line:?}"))
+            .trim()
+            .trim_end_matches('%')
+            .trim_end_matches(" us")
+            .parse()
+            .unwrap_or_else(|e| panic!("{key:?} is not a decimal integer in {line:?}: {e}"))
+    };
+    Overview {
+        wall_us: value("Wall"),
+        workers: usize::try_from(value("Workers")).expect("a worker count fits a usize"),
+        tasks: value("Tasks"),
+        avg_util_pct: value("Avg Utilization"),
+    }
+}
+
+/// Every `[Aggregate Task Statistics]` row, by the task-type name heading
+/// it. The header line has the same field count and is excluded by its own
+/// first field, `Type`, naming no task type.
+fn type_rows(report: &str) -> HashMap<String, TypeRow> {
     report
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let _id: usize = fields.next()?.parse().ok()?;
-            fields.next()?.parse().ok()
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() != 6 || !TASK_TYPE_NAMES.contains(&fields[0]) {
+                return None;
+            }
+            Some((
+                fields[0].to_string(),
+                TypeRow {
+                    count: fields[1].parse().ok()?,
+                    total_us: fields[2].parse().ok()?,
+                    avg_us: fields[3].parse().ok()?,
+                    min_us: fields[4].parse().ok()?,
+                    max_us: fields[5].parse().ok()?,
+                },
+            ))
         })
         .collect()
 }
+
+/// Every `[Worker Utilization]` data row, in the order the report prints
+/// them. A row is one whose eight fields start with a plain worker id, which
+/// the header, the rules and the `Total` line all fail to be.
+fn worker_rows(report: &str) -> Vec<WorkerRow> {
+    report
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() != 8 {
+                return None;
+            }
+            Some(WorkerRow {
+                id: fields[0].parse().ok()?,
+                tasks: fields[1].parse().ok()?,
+                busy_us: fields[2].parse().ok()?,
+                idle_us: fields[3].parse().ok()?,
+                avg_us: fields[4].parse().ok()?,
+                min_us: fields[5].parse().ok()?,
+                max_us: fields[6].parse().ok()?,
+                util_pct: fields[7].trim_end_matches('%').parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// The `Total` line of `[Worker Utilization]`.
+fn total_row(report: &str) -> TotalRow {
+    let line = report
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some("Total"))
+        .unwrap_or_else(|| panic!("no Total line in:\n{report}"));
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(fields.len(), 6, "a Total line reads {line:?}");
+    let number = |field: &str| -> u64 {
+        field
+            .trim_end_matches('%')
+            .parse()
+            .unwrap_or_else(|e| panic!("{field:?} is not a decimal integer: {e}"))
+    };
+    TotalRow {
+        tasks: number(fields[1]),
+        busy_us: number(fields[2]),
+        idle_us: number(fields[3]),
+        util_pct: number(fields[4]),
+    }
+}
+
+/// Every task-type name [`TfProfObserver::summary`]'s
+/// `[Aggregate Task Statistics]` table can head a row with, which is
+/// `TaskType::as_str` over every variant a dispatched task reports.
+const TASK_TYPE_NAMES: [&str; 7] = [
+    "static",
+    "subflow",
+    "condition",
+    "module",
+    "async",
+    "placeholder",
+    "runtime",
+];
 
 /// A sink that refuses every write, for the error path of a dump.
 struct Failing;
@@ -936,7 +1099,7 @@ fn tfprof_clear_discards_every_segment_and_keeps_the_worker_count() {
     observer
         .dump(&mut dump)
         .expect("writing to a Vec never fails");
-    let (_uid, segments) = parse_tfp_block(&dump);
+    let segments = parse_tfp_block(&dump).segments;
     assert!(
         segments.is_empty(),
         "a dump after a clear is a well-formed block with nothing in it"
@@ -984,22 +1147,536 @@ fn a_default_tfprof_observer_is_a_fresh_one_with_an_id_of_its_own() {
     let (first_bytes, second_bytes, new_bytes) =
         (dumped(&first), dumped(&second), dumped(&from_new));
 
-    let (first_uid, first_segments) = parse_tfp_block(&first_bytes);
-    let (second_uid, second_segments) = parse_tfp_block(&second_bytes);
-    let (new_uid, new_segments) = parse_tfp_block(&new_bytes);
+    let first_block = parse_tfp_block(&first_bytes);
+    let second_block = parse_tfp_block(&second_bytes);
+    let new_block = parse_tfp_block(&new_bytes);
     assert!(
-        first_segments.is_empty() && second_segments.is_empty() && new_segments.is_empty(),
+        first_block.segments.is_empty()
+            && second_block.segments.is_empty()
+            && new_block.segments.is_empty(),
         "a fresh observer dumps a well-formed block with nothing in it"
     );
 
-    assert_ne!(first_uid, second_uid, "each default drew an id of its own");
-    assert_ne!(first_uid, new_uid, "and drew it from `new`'s own counter");
+    assert_ne!(
+        first_block.uid, second_block.uid,
+        "each default drew an id of its own"
+    );
+    assert_ne!(
+        first_block.uid, new_block.uid,
+        "and drew it from `new`'s own counter"
+    );
     assert_eq!(
         &first_bytes[8..],
         &new_bytes[8..],
         "the id is the only thing a default and a `new` differ in"
     );
     assert_eq!(&second_bytes[8..], &new_bytes[8..]);
+}
+
+// ----------------------------------------------------------------------------
+// The figures the two observers report, read back out of what they emitted
+// ----------------------------------------------------------------------------
+
+/// [`ChromeObserver::clear`] discards the trace it had recorded and leaves
+/// the observer recording.
+///
+/// That is the half of `clear` an observer with nothing in it cannot show:
+/// `clear_empties_a_set_up_observer` in this module's own unit tests clears
+/// an observer that recorded nothing, and a `clear` that did nothing at all
+/// satisfies it. `TfProfObserver`'s side of this is
+/// [`tfprof_clear_discards_every_segment_and_keeps_the_worker_count`] below.
+#[test]
+fn chrome_clear_discards_the_recorded_trace() {
+    let executor = Executor::new(2);
+    let observer = executor.make_observer(ChromeObserver::new());
+
+    let mut taskflow = Taskflow::new();
+    let dispatched = mixed_graph(&mut taskflow);
+    executor
+        .run(&taskflow)
+        .wait()
+        .expect("no task of the graph panicked");
+
+    assert_eq!(observer.num_tasks(), dispatched);
+    assert_eq!(
+        parse_trace_events(&observer.dump_to_string()).len(),
+        dispatched
+    );
+
+    observer.clear();
+    assert_eq!(observer.num_tasks(), 0, "every segment went");
+    assert_eq!(
+        observer.dump_to_string(),
+        "[]\n",
+        "and the trace with them, down to the empty array"
+    );
+
+    executor
+        .run(&taskflow)
+        .wait()
+        .expect("no task of the graph panicked");
+    assert_eq!(
+        observer.num_tasks(),
+        dispatched,
+        "a cleared observer is still recording"
+    );
+}
+
+/// How long a body here waits for its siblings to reach the rendezvous below
+/// before giving up and letting the assertions after the run report what
+/// went wrong.
+///
+/// Generous: nothing passes because of this number, and the only thing that
+/// reaches it is a run that was cancelled out from under the wait -- a task
+/// whose siblings are never going to start. [`spin_until`]'s own deadline
+/// *fails* where this one gives up, which is the wrong shape here for the
+/// reason `tests/basics.rs`'s `wait_or_give_up` gives: a failure raised from
+/// inside a task body would replace the diagnostic the assertions are, and
+/// it would wait two minutes to do it.
+const RENDEZVOUS_GIVE_UP_AFTER: Duration = Duration::from_secs(10);
+
+/// Counts this body in and waits for the other `workers - 1` to arrive, or
+/// gives up after [`RENDEZVOUS_GIVE_UP_AFTER`]: the handshake that puts one
+/// task in flight on every worker at once, and so hands every worker's own
+/// hooks a dispatch to be called around.
+fn hold_every_worker(started: &AtomicUsize, workers: usize) {
+    started.fetch_add(1, Ordering::SeqCst);
+    let deadline = Instant::now() + RENDEZVOUS_GIVE_UP_AFTER;
+    spin_until("every worker to be running a task", || {
+        started.load(Ordering::SeqCst) == workers || Instant::now() >= deadline
+    });
+}
+
+/// Every hook is told the id of the worker it is running on: over a run with
+/// one task in flight on every worker at once, the ids an observer is handed
+/// are exactly `0..WORKERS`, and each of them arrives on a thread of its
+/// own.
+///
+/// The rendezvous is what makes that exact rather than probable. There are
+/// as many tasks as workers and no body returns until all of them have
+/// started, so no worker can run two and none can be left out: each of the
+/// `WORKERS` dispatches is on a different thread, which a
+/// [`WorkerView::id`] answering a constant -- or one worker's id for
+/// another's -- cannot produce. The run's own assertions say nothing about
+/// an id, so this is the case that reads one.
+#[test]
+fn every_hook_is_told_the_id_of_the_worker_it_runs_on() {
+    const WORKERS: usize = 4;
+
+    #[derive(Default)]
+    struct Recording {
+        seen: Mutex<Vec<(usize, ThreadId)>>,
+    }
+
+    impl Recording {
+        fn record(&self, worker: &WorkerView<'_>) {
+            self.seen
+                .lock()
+                .expect("uncontended")
+                .push((worker.id(), thread::current().id()));
+        }
+    }
+
+    impl Observer for Recording {
+        fn set_up(&self, _num_workers: usize) {}
+
+        fn on_entry(&self, worker: WorkerView<'_>, _task: TaskView<'_>) {
+            self.record(&worker);
+        }
+
+        fn on_exit(&self, worker: WorkerView<'_>, _task: TaskView<'_>) {
+            self.record(&worker);
+        }
+    }
+
+    let executor = Executor::new(WORKERS);
+    let observer = executor.make_observer(Recording::default());
+
+    let started = Arc::new(AtomicUsize::new(0));
+    let mut taskflow = Taskflow::new();
+    for _ in 0..WORKERS {
+        let started = Arc::clone(&started);
+        taskflow.emplace(move || hold_every_worker(&started, WORKERS));
+    }
+    executor
+        .run(&taskflow)
+        .wait()
+        .expect("no task of the graph panicked");
+
+    let seen = observer.seen.lock().expect("uncontended").clone();
+    assert_eq!(seen.len(), 2 * WORKERS, "one entry and one exit per task");
+
+    let ids: HashSet<usize> = seen.iter().map(|&(id, _)| id).collect();
+    assert_eq!(
+        ids,
+        (0..WORKERS).collect::<HashSet<usize>>(),
+        "every worker ran one task, so every id was reported once"
+    );
+
+    let mut thread_of_id: HashMap<usize, ThreadId> = HashMap::new();
+    for &(id, on_thread) in &seen {
+        let claimed = *thread_of_id.entry(id).or_insert(on_thread);
+        assert_eq!(
+            claimed, on_thread,
+            "worker {id} was reported from two different threads"
+        );
+    }
+    let threads: HashSet<ThreadId> = thread_of_id.values().copied().collect();
+    assert_eq!(
+        threads.len(),
+        WORKERS,
+        "two of the {WORKERS} ids were reported from one thread"
+    );
+}
+
+/// [`TfProfObserver::summary`] reports the spans it measured rather than a
+/// constant: over three tasks of three different lengths on a single worker,
+/// every figure in both tables is read back and checked against the others
+/// and against the durations the bodies actually took.
+///
+/// One worker is what makes the arithmetic exact. The three tasks are a
+/// chain, so the one worker runs them in order with nothing overlapping: its
+/// busy time is their three spans, the observation window is the span from
+/// the first begin to the last end, and both tables are over the same three
+/// segments.
+///
+/// Three rather than two, and the middle length last. `Min` and `Max` are
+/// each kept by a two-branch expression -- `if count == 0 { span } else {
+/// min_span.min(span) }` -- whose first branch takes the span as it stands,
+/// so an implementation that reaches that branch when it should not reports
+/// the *last* span it saw. Over a chain of two, the last span is the right
+/// answer for one of the two columns whichever order they run in; over this
+/// one it is the right answer for neither, the last task being neither the
+/// shortest nor the longest.
+#[test]
+fn tfprof_summary_reports_the_spans_it_measured() {
+    const SHORT: Duration = Duration::from_millis(2);
+    const LONG: Duration = Duration::from_millis(30);
+    const MIDDLE: Duration = Duration::from_millis(12);
+    // Bounds well clear of all three sleeps, so no figure here depends on
+    // how much longer than its argument a `sleep` actually takes.
+    const FLOOR_US: u64 = 1_000;
+    const SHORT_CEILING_US: u64 = 8_000;
+    const LONG_FLOOR_US: u64 = 20_000;
+    const TASKS: u64 = 3;
+
+    let executor = Executor::new(1);
+    let observer = executor.make_observer(TfProfObserver::new());
+
+    let mut taskflow = Taskflow::new();
+    let short = taskflow.emplace(|| thread::sleep(SHORT));
+    let long = taskflow.emplace(|| thread::sleep(LONG));
+    let middle = taskflow.emplace(|| thread::sleep(MIDDLE));
+    taskflow.task(short).name("short").precede([long]);
+    taskflow.task(long).name("long").precede([middle]);
+    taskflow.task(middle).name("middle");
+
+    executor
+        .run(&taskflow)
+        .wait()
+        .expect("no task of the graph panicked");
+
+    let report = observer.summary_to_string();
+    let over = overview(&report);
+    assert_eq!(over.workers, 1, "in:\n{report}");
+    assert_eq!(over.tasks, TASKS, "in:\n{report}");
+    assert!(
+        over.wall_us >= LONG_FLOOR_US,
+        "the window must cover the long task's own sleep, in:\n{report}"
+    );
+
+    let statics = &type_rows(&report)["static"];
+    assert_eq!(statics.count, TASKS, "in:\n{report}");
+    assert!(statics.total_us >= LONG_FLOOR_US, "in:\n{report}");
+    assert!(
+        (FLOOR_US..=SHORT_CEILING_US).contains(&statics.min_us),
+        "the shortest of the three is the minimum, in:\n{report}"
+    );
+    assert!(
+        statics.max_us >= LONG_FLOOR_US,
+        "the longest of the three is the maximum, in:\n{report}"
+    );
+    assert_eq!(
+        statics.avg_us,
+        statics.total_us / statics.count,
+        "in:\n{report}"
+    );
+    assert!(
+        statics.min_us <= statics.avg_us && statics.avg_us <= statics.max_us,
+        "in:\n{report}"
+    );
+
+    let workers = worker_rows(&report);
+    assert_eq!(workers.len(), 1, "one worker ran everything, in:\n{report}");
+    let worker = &workers[0];
+    assert_eq!((worker.id, worker.tasks), (0, TASKS), "in:\n{report}");
+    assert!(worker.busy_us >= LONG_FLOOR_US, "in:\n{report}");
+    assert!(
+        worker.busy_us <= over.wall_us,
+        "busy time cannot exceed the window it was measured in, in:\n{report}"
+    );
+    assert_eq!(
+        worker.idle_us,
+        over.wall_us - worker.busy_us,
+        "in:\n{report}"
+    );
+    assert_eq!(
+        worker.avg_us,
+        worker.busy_us / worker.tasks,
+        "in:\n{report}"
+    );
+    assert!(
+        (FLOOR_US..=SHORT_CEILING_US).contains(&worker.min_us),
+        "in:\n{report}"
+    );
+    assert!(worker.max_us >= LONG_FLOOR_US, "in:\n{report}");
+    assert_eq!(
+        worker.util_pct,
+        worker.busy_us * 100 / over.wall_us,
+        "in:\n{report}"
+    );
+    assert!(
+        (1..=100).contains(&worker.util_pct),
+        "a worker that ran every task of the window is busy for some of it \
+         and not for more than all of it, in:\n{report}"
+    );
+
+    let total = total_row(&report);
+    assert_eq!(
+        (total.tasks, total.busy_us, total.idle_us),
+        (worker.tasks, worker.busy_us, worker.idle_us),
+        "the Total line of a one-worker table is that worker's own, in:\n{report}"
+    );
+    assert_eq!(
+        over.avg_util_pct, worker.util_pct,
+        "one worker's utilisation averaged over one worker, in:\n{report}"
+    );
+    assert_eq!(total.util_pct, over.avg_util_pct, "in:\n{report}");
+}
+
+/// The overview's `Avg Utilization` is every worker's own utilisation
+/// averaged over *all* of the executor's workers, and each worker's `Util%`
+/// is its busy time over the observation window: both recomputed from the
+/// columns the same report prints beside them.
+///
+/// Four workers, one task each and no body returning before the others have
+/// started, so every worker records a span of its own and the average is
+/// over four non-zero terms. One term is what cannot tell a sum divided by
+/// the worker count from a sum multiplied by it, which is why
+/// [`tfprof_summary_reports_the_spans_it_measured`] above is not also this
+/// case. The same run is what shows [`TfProfObserver::num_workers`] counts
+/// the workers that recorded something rather than those that did not.
+#[test]
+fn the_overview_averages_every_workers_own_utilisation() {
+    const WORKERS: usize = 4;
+    const BUSY: Duration = Duration::from_millis(20);
+
+    let executor = Executor::new(WORKERS);
+    let observer = executor.make_observer(TfProfObserver::new());
+
+    let started = Arc::new(AtomicUsize::new(0));
+    let mut taskflow = Taskflow::new();
+    for _ in 0..WORKERS {
+        let started = Arc::clone(&started);
+        taskflow.emplace(move || {
+            hold_every_worker(&started, WORKERS);
+            thread::sleep(BUSY);
+        });
+    }
+    executor
+        .run(&taskflow)
+        .wait()
+        .expect("no task of the graph panicked");
+
+    assert_eq!(
+        observer.num_workers(),
+        WORKERS,
+        "every worker recorded a task of its own"
+    );
+
+    let report = observer.summary_to_string();
+    let over = overview(&report);
+    assert_eq!(over.workers, WORKERS, "in:\n{report}");
+    assert_eq!(
+        over.tasks,
+        u64::try_from(WORKERS).expect("a worker count fits a u64"),
+        "in:\n{report}"
+    );
+
+    let workers = worker_rows(&report);
+    assert_eq!(workers.len(), WORKERS, "in:\n{report}");
+    let ids: Vec<usize> = workers.iter().map(|worker| worker.id).collect();
+    assert_eq!(ids, (0..WORKERS).collect::<Vec<usize>>(), "in:\n{report}");
+
+    let mut util_sum = 0u64;
+    for worker in &workers {
+        assert_eq!(worker.tasks, 1, "in:\n{report}");
+        assert_eq!(
+            worker.util_pct,
+            worker.busy_us * 100 / over.wall_us,
+            "worker {}'s own column, in:\n{report}",
+            worker.id
+        );
+        assert!(
+            (1..=100).contains(&worker.util_pct),
+            "worker {} was busy for some of the window and not for more than \
+             all of it, in:\n{report}",
+            worker.id
+        );
+        util_sum += worker.util_pct;
+    }
+
+    let expected_avg = util_sum / u64::try_from(WORKERS).expect("a worker count fits a u64");
+    assert_eq!(
+        over.avg_util_pct, expected_avg,
+        "the overview averages the four columns above, in:\n{report}"
+    );
+    assert_eq!(total_row(&report).util_pct, expected_avg, "in:\n{report}");
+    assert_eq!(
+        total_row(&report).tasks,
+        workers.iter().map(|worker| worker.tasks).sum::<u64>(),
+        "the Total line counts every row above it, in:\n{report}"
+    );
+}
+
+/// A worker whose task preempted itself counts the overlap once: the busy
+/// time of a worker that ran a nested dispatch inside an outer one is the
+/// outer span, not the two spans added up.
+///
+/// The subflow's own `join` is what nests them -- it coruns the subgraph on
+/// the worker already inside the subflow body, so the child's
+/// `on_entry`/`on_exit` pair falls inside the parent's, which is what the
+/// `observer::timeline` module's begin stack is for and what the dump
+/// reports as a level of 1. Every other case in this file runs a graph whose
+/// segments are all at level 0, where adding the spans up and merging them
+/// give the same answer.
+#[test]
+fn a_worker_that_preempted_itself_counts_the_overlap_once() {
+    const NESTED: Duration = Duration::from_millis(30);
+
+    let executor = Executor::new(1);
+    let observer = executor.make_observer(TfProfObserver::new());
+
+    let mut taskflow = Taskflow::new();
+    let outer = taskflow.emplace_subflow(|subflow: &mut Subflow<'_>| {
+        subflow.emplace(|| thread::sleep(NESTED));
+        subflow
+            .join()
+            .expect("the subgraph's one task does not panic");
+    });
+    taskflow.task(outer).name("outer");
+
+    executor
+        .run(&taskflow)
+        .wait()
+        .expect("no task of the graph panicked");
+
+    let mut dump = Vec::new();
+    observer
+        .dump(&mut dump)
+        .expect("writing to a Vec never fails");
+    let block = parse_tfp_block(&dump);
+    let levels: HashSet<u32> = block.segments.iter().map(|segment| segment.level).collect();
+    assert_eq!(
+        levels,
+        HashSet::from([0, 1]),
+        "the premise: the child ran nested inside the parent on one worker"
+    );
+
+    let report = observer.summary_to_string();
+    let over = overview(&report);
+    let workers = worker_rows(&report);
+    assert_eq!(workers.len(), 1, "one worker ran both, in:\n{report}");
+    let worker = &workers[0];
+
+    let span_total: u64 = type_rows(&report).values().map(|row| row.total_us).sum();
+    assert!(
+        worker.busy_us < span_total,
+        "the nested span is inside the outer one, so adding the two up \
+         double-counts it: busy {} against spans totalling {span_total}, \
+         in:\n{report}",
+        worker.busy_us
+    );
+    assert!(
+        worker.busy_us <= over.wall_us,
+        "busy time cannot exceed the window it was measured in, in:\n{report}"
+    );
+    assert!((1..=100).contains(&worker.util_pct), "in:\n{report}");
+}
+
+/// [`TfProfObserver::dump`]'s per-segment type byte names the kind of task
+/// the segment was, and its header's origin is a wall-clock reading: the two
+/// fields of the block that carry a value rather than a count, and the two
+/// [`tfprof_observer_dumps_a_valid_block`] above reads past.
+///
+/// The type codes are the ones the module's own documented layout packs into
+/// the byte's upper 3 bits, so they are spelled out here rather than read
+/// from the crate: this case is a reader of that format, and a reader that
+/// took the codes from the writer would agree with it however both moved.
+#[test]
+fn tfprof_dump_reports_each_segments_type_and_its_wall_clock_origin() {
+    /// The documented 3-bit code of each kind [`mixed_graph`] dispatches.
+    const EXPECTED_CODE: [(&str, u8); 5] = [
+        ("a", 0),
+        ("selected", 0),
+        ("subflow", 1),
+        ("cond", 2),
+        ("runtime", 6),
+    ];
+
+    let before_us = unix_epoch_micros();
+    let executor = Executor::new(3);
+    let observer = executor.make_observer(TfProfObserver::new());
+
+    let mut taskflow = Taskflow::new();
+    let dispatched = mixed_graph(&mut taskflow);
+    executor
+        .run(&taskflow)
+        .wait()
+        .expect("no task of the graph panicked");
+    let after_us = unix_epoch_micros();
+
+    let mut dump = Vec::new();
+    observer
+        .dump(&mut dump)
+        .expect("writing to a Vec never fails");
+    let block = parse_tfp_block(&dump);
+    assert_eq!(block.segments.len(), dispatched);
+
+    assert!(
+        (before_us..=after_us).contains(&block.origin_us),
+        "the origin must be the wall-clock reading `set_up` took, which is \
+         inside the {}us this case spans: {}",
+        after_us - before_us,
+        block.origin_us
+    );
+
+    let codes: HashMap<&str, u8> = EXPECTED_CODE.into_iter().collect();
+    for segment in &block.segments {
+        let expected = codes
+            .get(segment.name.as_str())
+            .unwrap_or_else(|| panic!("mixed_graph named no task {:?}", segment.name));
+        assert_eq!(
+            segment.type_code, *expected,
+            "the type byte of {:?} names a kind it was not",
+            segment.name
+        );
+    }
+}
+
+/// Now in microseconds since the Unix epoch, the reading
+/// [`TfProfObserver::dump`]'s header carries as its origin. Hand-rolled
+/// rather than read from the crate for the reason
+/// [`tfprof_dump_reports_each_segments_type_and_its_wall_clock_origin`]
+/// gives about the type codes.
+fn unix_epoch_micros() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("a clock set after 1970")
+            .as_micros(),
+    )
+    .expect("a reading of this century fits a u64")
 }
 
 // ----------------------------------------------------------------------------

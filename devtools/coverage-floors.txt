@@ -39,7 +39,7 @@ src/executor/rng.rs                       93
 src/executor/run_handle.rs                97
 src/executor/runtime.rs                   96
 src/executor/runtime_async.rs             95
-src/executor/scope.rs                     80
+src/executor/scope.rs                     84
 src/executor/subflow.rs                   93
 src/executor/topology/job.rs              96
 src/executor/topology/mod.rs              94
@@ -52,7 +52,7 @@ src/graph/mod.rs                          94
 src/graph/node.rs                         98
 src/graph/work.rs                         91
 src/lib.rs                                 0
-src/observer/chrome.rs                    91
+src/observer/chrome.rs                    92
 src/observer/mod.rs                       92
 src/observer/tfprof.rs                    93
 src/observer/timeline.rs                  95

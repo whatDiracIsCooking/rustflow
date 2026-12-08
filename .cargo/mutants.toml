@@ -7,7 +7,7 @@
 # otherwise leave the pattern standing and silently un-pin the property.
 # The argument for every one of them is in `DESIGN.md`, under "Documentation
 # and tooling" -- in particular that the third mutant of
-# `partitioner.rs:429:22`,
+# `partitioner.rs:520:22`,
 # `q > chunk_size`, is *not* here and is killed by
 # `the_guided_loop_shrinks_its_chunks_with_the_remaining_work`.
 #
@@ -16,22 +16,30 @@
 # `DESIGN.md` -- rather than quietly hiding whatever moved onto the line. Single
 # quotes because these are regexes: a TOML basic string would eat the
 # backslashes.
+#
+# Every pattern below matches exactly one mutant of this tree as of
+# 2026-12-08, and the check that it still does is one subtraction:
+# `cargo mutants --no-config --list` and `cargo mutants --list` differ by
+# exactly the number of patterns here. Eleven had stopped matching by that
+# date, their keys written against lines that had since moved, so the
+# difference was 64 against 75 patterns and the total quoted from `--list`
+# was counting eleven mutants this file meant to suppress.
 exclude_re = [
     # `EXCEPTION | CAUGHT` over two disjoint bits, where `a | b == a ^ b`.
-    'graph/node\.rs:132:43: replace \| with \^ in NodeBase::claim_panic',
-    'graph/node\.rs:162:47: replace \| with \^ in NodeBase::take_panic',
+    'graph/node\.rs:151:43: replace \| with \^ in NodeBase::claim_panic',
+    'graph/node\.rs:181:47: replace \| with \^ in NodeBase::take_panic',
     # `if b1 > b2 { swap(b1, b2) }`: swapping equal bounds is a no-op.
-    'algorithm/partitioner\.rs:679:15: replace > with >= in RandomPartitioner<C>::chunk_size_range',
+    'algorithm/partitioner\.rs:770:15: replace > with >= in RandomPartitioner<C>::chunk_size_range',
     # The guided loop's floor clamp, whose condition its own branch makes false.
-    'algorithm/partitioner\.rs:429:22: replace < with <= in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
-    'algorithm/partitioner\.rs:429:22: replace < with == in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
+    'algorithm/partitioner\.rs:520:22: replace < with <= in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
+    'algorithm/partitioner\.rs:520:22: replace < with == in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
     # `p1`, which picks the atomic that hands out the next chunk, not its size.
-    'algorithm/partitioner\.rs:408:20: replace \* with \+ in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
-    'algorithm/partitioner\.rs:408:20: replace \* with / in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
-    'algorithm/partitioner\.rs:408:24: replace \* with \+ in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
-    'algorithm/partitioner\.rs:408:24: replace \* with / in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
-    'algorithm/partitioner\.rs:408:38: replace \+ with \* in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
-    'algorithm/partitioner\.rs:408:38: replace \+ with - in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
+    'algorithm/partitioner\.rs:499:20: replace \* with \+ in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
+    'algorithm/partitioner\.rs:499:20: replace \* with / in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
+    'algorithm/partitioner\.rs:499:24: replace \* with \+ in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
+    'algorithm/partitioner\.rs:499:24: replace \* with / in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
+    'algorithm/partitioner\.rs:499:38: replace \+ with \* in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
+    'algorithm/partitioner\.rs:499:38: replace \+ with - in <impl DynamicLoop for GuidedPartitioner<C>>::loop_dynamic_until',
     # `(resolved & !STACK_MASK) | index` over two disjoint fields, again
     # `a | b == a ^ b`.
     'executor/notifier\.rs:668:17: replace \| with \^ in <impl Notifier for NonblockingNotifier>::commit_wait',
@@ -186,4 +194,23 @@ exclude_re = [
     # hands that call an empty input and an empty output. The `==` and `<`
     # mutants of the same comparison are different programs and are caught.
     'algorithm/scan\.rs:353:14: replace > with >= in Runtime',
+    # Two more `|`s over disjoint bit fields, where `a | b == a ^ b`. The
+    # `.tfp` block's per-segment byte is `(type_code << 5) | (name_len &
+    # 0x1F)`, whose two operands occupy the byte's upper 3 bits and its lower
+    # 5; and a LEB128 byte's continuation bit is `low_bits | 0x80` over a
+    # `low_bits` masked to `0x7F`. The `&` mutant of each expression is a
+    # different program and both are caught -- the first by the type code and
+    # the name length both reading zero, the second by the varint round trip
+    # at 128 and above.
+    'observer/tfprof\.rs:382:68: replace \| with \^ in TfProfObserver::dump',
+    'observer/tfprof\.rs:676:59: replace \| with \^ in write_varint',
+    # A guard already true on every path that reaches it. `summary` prints its
+    # task-type table under `type_summaries.values().any(|t| t.count > 0)`,
+    # and `TaskSummary::update` is the only thing that puts an entry in that
+    # map and always leaves its `count` at one or more, so `>= 0` for `> 0`
+    # answers true exactly where `> 0` does -- and on the one state where the
+    # map is empty, which `summary` has already returned from, both answer
+    # false. The `==` and `<` mutants of the same comparison skip the table
+    # and are caught.
+    'observer/tfprof\.rs:520:52: replace > with >= in TfProfObserver::summary',
 ]

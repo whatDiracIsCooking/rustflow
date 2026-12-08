@@ -334,15 +334,16 @@ interleaving-dependent line can fail the gate on any file.
 **The risk it takes is the other one**, deliberately. A margin this wide will
 not notice a small loss: four lines on a small file, two points on a large one,
 and on the smallest files a floor only a gross regression trips —
-`executor/scope.rs` is floored at 80% against a measured 93.33%, and `src/lib.rs`,
+`executor/scope.rs` is floored at 84% against a measured 90.00%, and `src/lib.rs`,
 three executable lines long, gets a floor of 0, which gates nothing and says so
 when it is written. That is the trade taken on purpose. A floor that flakes is
 paid for by every pull request, and the first thing it buys is the habit of
 ignoring a red `coverage`; a floor that is too low is paid for once, by a
 reviewer, and `--write-floors` raises it in one command on a tree that has
-earned it. The floors can only rise from here: the mutation chain adds tests,
-and the re-measure that closed the milestone raised nine of the 54 on the
-strength of them, which "What the suite is held to" below names.
+earned it. The floors can only rise from here: the two re-measures
+since they were written have raised **eleven** of the 54 between them -- nine
+when the test-hardening milestone closed and two when the mutation milestone
+did -- and "What the suite is held to" below names both sets.
 
 **They are floors on line coverage only, and a line floor is partly a floor on
 test code.** Regions and functions are not floored: the never-executed function
@@ -520,29 +521,38 @@ Coverage, mutation and the two weekly lanes are the evidence behind the suite,
 and exactly one of them fails a pull request: the per-file coverage floors. The
 sections above say what each is and how to run it; this one is the **state of
 each on a dated measurement of this tree**, which is what the next pass starts
-from, and every figure in it names the command it came from. The milestone that
-put them there ran 2026-11-21 to 2026-11-24 and is the sixth with no step
-number in [`porting.md`](porting.md).
+from, and every figure in it names the command it came from. The figures come
+from two milestones: **test hardening**, which built these lanes, ran
+2026-11-21 to 2026-11-24 and is the sixth with no step number in
+[`porting.md`](porting.md); and the **mutation-coverage** milestone that
+closed on 2026-12-08 over five runs, which closed the gap the first one had
+mapped and is where every mutation figure below is dated.
 
-**Coverage.** `devtools/coverage.sh --functions --check-floors`, 2026-11-24, at
-commit be63c15: **97.85% of 17178 lines** (370 missed), 97.53% of 19954 regions
-and **91.42% of 2424 function groups**, 208 of which the suite never executed —
-**10 of 1267 production groups** and 198 of 1157 in `src/`'s own `#[cfg(test)]`
-code. The two further runs of the same tree quoted below --
-`--functions --write-floors` and `--check-floors` -- read 372 and 373 missed
-lines (97.83% both) and the identical 208, 10 and 198, which is the order of
-the spread this page already describes: the line figure moves by a line or two
-between runs, the function counts do not move at all. The baseline the lane
-started from, for comparison, is the one above: 96.20% of 17035 lines and 253
-never-executed groups, measured on 2026-11-21 at 59cf9e4.
+**Coverage.** `devtools/coverage.sh --functions --check-floors`, 2026-12-08,
+at bf3e797 plus this change: **97.86% of 17384 lines** (372 missed), 97.56% of
+20231 regions and **91.52% of 2452 function groups**, 208 of which the suite
+never executed — **10 of 1280 production groups** and 198 of 1172 in `src/`'s
+own `#[cfg(test)]` code. The two further runs of the same tree quoted below --
+`--write-floors` and `--check-floors` -- read 371 and 373 missed lines (97.87%
+and 97.85%) and the identical 208, 10 and 198, which is the order of the
+spread this page already describes: the line figure moves by a line or two
+between runs, the function counts do not move at all. Two earlier
+measurements, for comparison: the baseline the lane started from, 96.20% of
+17035 lines and 253 never-executed groups on 2026-11-21 at 59cf9e4; and the
+one the mutation milestone started from, which this entry replaces, 97.85% of
+17178 lines with the same 208 on 2026-11-24 at be63c15.
 
 The production count is the one a coverage gap can be read off, and its
-trajectory across the milestone is **55 → 25 → 10**: 55 of 1267 when #442 split
-the listing (5d804e4), 25 once the five dispositions had landed (3d9a290), 10
-today — with the test-code count at exactly 198 in all three, which is the split
-earning its keep. The ten that remain are each a **recorded exception with an
-entry in [`DESIGN.md`](../DESIGN.md)**, and no production function the suite
-never executes is an owed test:
+trajectory is **55 → 25 → 10 → 10**: 55 of 1267 when #442 split the listing
+(5d804e4), 25 once the test-hardening milestone's five dispositions had landed
+(3d9a290), 10 at the end of that milestone (be63c15), and 10 of **1280**
+today. The denominator grew by thirteen groups and the gap did not grow at
+all, with the test-code count at exactly 198 in all four readings, and that
+is what the five mutation runs' own new cases amount to from the coverage
+lane's side: they drive code the suite already reached, and no production
+function they left behind goes un-executed. The ten that remain are each a
+**recorded exception with an entry in [`DESIGN.md`](../DESIGN.md)**, and no
+production function the suite never executes is an owed test:
 
 - five `assert_send_sync` calls in `const _: () = { ... }` blocks —
   `graph/mod.rs`, `taskflow.rs` and `executor/topology/{job,ownership,run}.rs`
@@ -556,64 +566,94 @@ never executes is an owed test:
   case does not (#428).
 
 So a new line in that section of a later listing is new, and that is the
-comparison to make rather than a percentage.
+comparison to make rather than a percentage. **`src/observer/` has no line in
+it**, which is what #481's acceptance asks of the four files it mutated.
 
-**The floors stand at 54, all met**, thinnest headroom **1.64 points** —
-`algorithm/for_each_index.rs` against a floor of 95 — on the `--check-floors`
-run above. This issue's re-measure raised **nine** of them through
+**The floors stand at 54, all met**, thinnest headroom **2.00 points** —
+`algorithm/fill.rs` against a floor of 98, measured at 100.00% — on the
+`--check-floors` run above. This measure raised **two** of them through
 `devtools/coverage.sh --write-floors` and the margin rule above:
-`executor/async.rs` 92 to 97, `executor/async_node.rs` 92 to 96,
-`executor/mod.rs` 94 to 98, `executor/notifier.rs` 95 to 97,
-`executor/queue.rs` 96 to 98, `executor/rng.rs` 92 to 93,
-`executor/run_handle.rs` 95 to 97, `executor/subflow.rs` 91 to 93 and
-`executor/topology/job.rs` 91 to 96. Those nine are exactly the files the four
-mutation runs below added tests to, which is the mutation chain paying the
-coverage lane. One floor the same run offered was **not** taken:
-`algorithm/partitioner.rs` measured 98.71% in it against the 99.04% its
-standing floor of 97 was written from, so `--write-floors` proposed 96, and a
-floor that moves down is a floor measured on an unlucky run rather than a tree
-that has lost coverage. Floors rise; a `--write-floors` diff is read before it
-is committed, and a line that falls in it is dropped.
+`executor/scope.rs` 80 to 84 and `observer/chrome.rs` 91 to 92. Two where the
+previous re-measure took nine, and the reason is worth a line: the five
+mutation runs added their cases to files already well clear of their floors —
+`algorithm/sort.rs` measures 98.15% against a floor of 96,
+`algorithm/for_each_index.rs` 97.25% against 95 — so a case written to kill a
+mutant buys a kill without buying a point, which is the coverage lane and the
+mutation lane measuring different things rather than either one failing. The
+`scope.rs` rise is #474's own work rather than this milestone's. **No floor
+fell in this diff**, so nothing had to be dropped from it, and the rule stands
+as written: a floor that moves down is a floor measured on an unlucky run
+rather than a tree that has lost coverage. Floors rise; a `--write-floors`
+diff is read before it is committed, and a line that falls in it is dropped.
 
-**Mutation.** `cargo mutants --list`, 2026-11-24, generates **2486** mutants
-over `src/`, after the 46 `exclude_re` patterns in `.cargo/mutants.toml` —
+**Mutation.** `cargo mutants --list`, 2026-12-08, generates **2456** mutants
+over `src/`, after the 78 `exclude_re` patterns in `.cargo/mutants.toml` —
 `--list` applies the config, so every count here is a count of mutants a run
-would actually report. Which files have been mutated, and when:
+would actually report, and **all 78 of those patterns match a mutant of this
+tree**, which is a thing to re-check rather than assume. The check is one
+subtraction: `cargo mutants --no-config --list` reads 2534, and 2534 − 2456
+is exactly the pattern count. Eleven of #274's patterns, the oldest in the
+file, had stopped matching long before this measurement — they are keyed on
+`file:line:col` and their lines had moved, `graph/node.rs:132:43` to
+`151:43` and `partitioner.rs:408` to `499` among them — so the 2486 this
+page carried before was counting eleven mutants the config meant to
+suppress, and that subtraction read 35 against 46 patterns. That fail-open is
+the behaviour [`DESIGN.md`](../DESIGN.md)'s #309 entry designed, a pattern that
+stops matching being better than one that hides whatever moved onto its
+line, and re-deriving the key from the argument there is the response it
+prescribes. #481 did that for all eleven, by function name, operator pair
+and column rather than by line arithmetic.
+
+**Every `src/` file that generates a mutant at all is now either mutated or
+declined.** Which files, by which run:
 
 | Files | Mutants today | Run |
 |---|---|---|
-| `src/graph/` | 208 | #274, 2026-11-18 |
+| `src/graph/` | 206 | #274, 2026-11-18 |
 | `src/semaphore.rs` | 26 | #274, 2026-11-18 |
-| `src/algorithm/partitioner.rs` | 189 | #274, 2026-11-18 |
+| `src/algorithm/partitioner.rs` | 180 | #274, 2026-11-18 |
 | `src/executor/{notifier,rng,queue}.rs` | 229 | #430, 2026-11-21; re-verified #454, 2026-11-24 |
-| `src/executor/{worker,mod,scope,corun,module,dependent_async}.rs` | 203 | #432, 2026-11-21; re-verified #457, 2026-11-23 |
+| `src/executor/{worker,mod,scope,corun,module,dependent_async}.rs` | 209 | #432, 2026-11-21; re-verified #457, 2026-11-23 |
 | `src/executor/topology/` and `src/executor/run_handle.rs` | 215 | #433, 2026-11-21 |
 | `src/executor/{runtime,runtime_async,async,async_node,subflow}.rs` and `src/task_group.rs` | 284 | #434, 2026-11-23 |
+| `src/algorithm/sort.rs` | 232 | #477, 2026-12-08 |
+| `src/pipeline/{scheduler,data_pipeline,pipe}.rs` | 102 | #478, 2026-12-08 |
+| `src/algorithm/{for_each_index,merge,index_range,find,scan}.rs` | 298 | #479, 2026-12-08 |
+| `src/algorithm/{mod,reduce,transform,fill,generate,for_each,module}.rs` | 105 | #480, 2026-12-08 |
+| `src/observer/{tfprof,mod,timeline,chrome}.rs` | 161 | #481, 2026-12-08 |
 
-A run's own total is larger than its row, because the exclusions it argued for
-are in the count above and were not in its: #430 drove 232 mutants, #432 227,
-#433 220 and #434 287, 966 between them, and each of those four numbers belongs
-to the issue that measured it rather than to this tree. What the four runs
-found is in `DESIGN.md`'s mutation entries, and the summary is that **none of
-them found a bug in the port**: every finding was a defect in a test, in an
-instrument or in the method, most often a test that asserted less than it
-appeared to.
+A run's own total is larger than its row whenever the exclusions it argued
+for are in the count above and were not in its: #430 drove 232 mutants, #432
+227, #433 220, #434 287, #477 254, #478 102, #479 305, #480 105 and #481
+164 — **1896 between them**, and each of those nine numbers belongs to the
+issue that measured it rather than to this tree. What the runs found is in
+`DESIGN.md`'s mutation entries, and the summary is that **none of them found
+a bug in the port**: every finding was a defect in a test, in an instrument
+or in the method, most often a test that asserted less than it appeared to —
+a bound where the port promises a value, or a kill that depended on a draw
+or a race.
 
-The same `--list`, over the files no run has reached yet, is the map the next
-pass starts from — **1132 mutants**, which is 46% of the crate's:
+**The declined area is the one row with no run**, recorded in `DESIGN.md`
+with its argument and with what would reopen it — **209 mutants, 8.5% of the
+2456**:
 
 | Files | Mutants | Note |
 |---|---|---|
-| `src/algorithm/` less `partitioner.rs` | 664 | `sort.rs` is 254 of them, `for_each_index.rs` 98, `merge.rs` 65 |
-| `src/observer/` | 164 | `tfprof.rs` 75, `mod.rs` 39, `timeline.rs` 35, `chrome.rs` 15 |
-| `src/pipeline/` | 99 | `scheduler.rs` 52, `data_pipeline.rs` 31, `pipe.rs` 16 |
-| the handle and builder surface | 205 | `task.rs` 62, `dump.rs` 44, `taskflow.rs` 30, `subflow.rs` 25, `flow_builder.rs` 19, `async_task.rs` 19, `runtime.rs` 6 |
+| `src/task.rs` | 62 | `TaskRef`/`TaskMut`, fifteen query and nineteen editing methods onto `Graph` and `Node` |
+| `src/dump.rs` | 48 | the one member that computes; reconsider this first, and it moved 44 → 48 with #470 |
+| `src/taskflow.rs` | 30 | nine methods over a `Graph` and a name |
+| `src/subflow.rs` | 25 | six, onto `src/executor/subflow.rs` |
+| `src/flow_builder.rs` | 19 | two required methods; every other is provided and forwards |
+| `src/async_task.rs` | 19 | six, onto `src/executor/async_node.rs` |
+| `src/runtime.rs` | 6 | three, onto `src/executor/runtime.rs` |
 
-Those four groups and the seven rows above account for all 2486, so the map has
-no gap in it. Three of the crate's 55 files under `src/` generate no mutant at
-all and are in neither table: `executor/topology/mod.rs`, which is 16 lines of
-production code in front of the crate's largest test module, and
-`pipeline/mod.rs` and `lib.rs`, which are documentation and re-exports.
+Those thirteen rows account for all 2456, so the map has no gap in it: 2247
+mutated and 209 declined, which is **91.5% mutated** against the 54.3% this
+lane stood at on 2026-11-24. Three of the crate's 55 files under `src/`
+generate no mutant at all and are in neither table:
+`executor/topology/mod.rs`, which is 16 lines of production code in front of
+the crate's largest test module, and `pipeline/mod.rs` and `lib.rs`, which
+are documentation and re-exports.
 
 **How a run of this kind must be driven is itself a finding** (#433, corrected
 and widened by #457), and it is not the default. One job at a time, in a
@@ -625,7 +665,10 @@ writes. The test selection goes through `--cargo-arg` rather than
 `--cargo-test-arg`, which is the difference between the build phase compiling
 the one target and all ninety; survivors are then re-measured unfiltered over
 the whole suite; and the verdicts are tallied from `outcomes.json`, not from
-stdout, which carries only MISSED, TIMEOUT and UNVIABLE when it is not a tty.
+stdout, which carries **MISSED and TIMEOUT alone** when it is not a tty —
+#481's runs wrote no `UNVIABLE` line for any of their 36 unviable mutants,
+which is one correction to #433's reading of the same thing and one more
+reason the list to read is the file.
 `DESIGN.md`'s entry on it has the evidence for each of those, and
 [`.cargo/mutants.toml`](../.cargo/mutants.toml) carries the equivalent mutants
 a run must not report.
