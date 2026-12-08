@@ -37,7 +37,8 @@ mod slice_graphs;
 
 use slice_graphs::{
     LENGTHS, assert_all, assert_filled_to, bounded_by_a_setup_task, from_a_setup_task,
-    over_lengths, over_owned_data, wrapper_runs_once_per_worker,
+    over_lengths, over_owned_data, wrapper_runs_once_for_a_covering_chunk_size,
+    wrapper_runs_once_per_worker,
 };
 
 // ----------------------------------------------------------------------------
@@ -279,6 +280,17 @@ fn closure_wrapper_runs_once_per_worker() {
     wrapper_runs_once_per_worker(|runtime, data, part| {
         runtime.generate(data, || 1, part);
         assert!(data.iter().all(|&v| v == 1));
+    });
+}
+
+/// A chunk size that covers the whole slice generates into it right here,
+/// under one call of the closure wrapper rather than one per worker; see
+/// `tests/fill.rs`'s identical case for what that short-circuit is (#480).
+#[test]
+fn a_covering_chunk_size_generates_under_one_wrapper_call() {
+    wrapper_runs_once_for_a_covering_chunk_size(|runtime, data, part| {
+        runtime.generate(data, || 5, part);
+        assert!(data.iter().all(|&v| v == 5));
     });
 }
 

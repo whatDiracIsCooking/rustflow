@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustflow::algorithm::SlicePartitioner;
-use rustflow::algorithm::partitioner::StaticPartitioner;
+use rustflow::algorithm::partitioner::{DynamicPartitioner, StaticPartitioner};
 use rustflow::prelude::*;
 use rustflow::{Executor, Runtime};
 
@@ -260,4 +260,48 @@ pub fn wrapper_runs_once_per_worker(
 
         assert_eq!(wrapper_called.load(Ordering::Relaxed), tc, "tc={tc}");
     }
+}
+
+/// Asserts that a chunk size covering the whole slice runs `body` right
+/// here, under exactly one call of the closure wrapper, on a pool of four
+/// workers.
+///
+/// The other side of [`wrapper_runs_once_per_worker`]'s short-circuit,
+/// `W <= 1 || N <= part.chunk_size()`, and over the dynamic family rather
+/// than the static one because that is what makes the two sides countable:
+/// above the chunk size `drive_shared` hands all four workers the shared
+/// pool and wraps each of them, where the short-circuit wraps the whole
+/// slice once -- with the same output either way (#480).
+pub fn wrapper_runs_once_for_a_covering_chunk_size(
+    body: impl Fn(&mut Runtime<'_>, &mut [i32], DynamicPartitioner<CountingWrapper>)
+    + Send
+    + Sync
+    + 'static,
+) {
+    const COVERED: usize = 64;
+
+    let wrapper_called = Arc::new(AtomicUsize::new(0));
+    let mut taskflow = Taskflow::new();
+
+    let wrapper_called_body = Arc::clone(&wrapper_called);
+    taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+        let mut data = vec![0i32; COVERED];
+        let wrapper_called = Arc::clone(&wrapper_called_body);
+        let wrapper: CountingWrapper = Box::new(move |task: &mut dyn FnMut()| {
+            wrapper_called.fetch_add(1, Ordering::Relaxed);
+            task();
+        });
+        body(
+            runtime,
+            &mut data,
+            DynamicPartitioner::with_closure_wrapper(COVERED, wrapper),
+        );
+    });
+
+    Executor::new(4)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+
+    assert_eq!(wrapper_called.load(Ordering::Relaxed), 1);
 }

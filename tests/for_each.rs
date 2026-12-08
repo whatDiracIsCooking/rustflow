@@ -511,6 +511,52 @@ fn closure_wrapper_for_each_dynamic() {
     }
 }
 
+/// A chunk size that covers the whole slice runs `f` over every element
+/// right here, under one call of `part`'s closure wrapper and with no
+/// [`Runtime::scope`] at all, which is what [`Runtime::for_each`]'s own docs
+/// promise for `W <= 1 || data.len() <= part.chunk_size()`.
+///
+/// The dynamic family is what makes the two sides of that short-circuit
+/// countable: above the chunk size it hands all four workers the shared pool
+/// and wraps each of them, where the short-circuit wraps the whole slice
+/// once -- the elements visited, and so the output, being the same either
+/// way (#480).
+#[test]
+fn a_covering_chunk_size_runs_for_each_under_one_wrapper_call() {
+    let wrapper_called = Arc::new(AtomicUsize::new(0));
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut taskflow = Taskflow::new();
+
+    let wrapper_called_body = Arc::clone(&wrapper_called);
+    let count_body = Arc::clone(&count);
+    taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+        let mut range = vec![0i32; UPPER];
+        let wrapper_called = Arc::clone(&wrapper_called_body);
+        let wrapper = move |task: &mut dyn FnMut()| {
+            wrapper_called.fetch_add(1, Ordering::Relaxed);
+            task();
+        };
+        let count = Arc::clone(&count_body);
+        runtime.for_each(
+            &mut range,
+            move |i: &mut i32| {
+                count.fetch_add(1, Ordering::Relaxed);
+                *i = 1;
+            },
+            DynamicPartitioner::with_closure_wrapper(UPPER, wrapper),
+        );
+        assert!(range.iter().all(|&v| v == 1));
+    });
+
+    Executor::new(4)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+
+    assert_eq!(count.load(Ordering::Relaxed), UPPER);
+    assert_eq!(wrapper_called.load(Ordering::Relaxed), 1);
+}
+
 // ----------------------------------------------------------------------------
 // ParallelFor.DependentAsync
 // ----------------------------------------------------------------------------

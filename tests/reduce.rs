@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use rustflow::algorithm::index_range::IndexRange;
 use rustflow::algorithm::partitioner::{
     DefaultClosureWrapper, DynamicPartitioner, GuidedPartitioner, RandomPartitioner,
-    StaticPartitioner,
+    SplittingPartitioner, StaticPartitioner,
 };
 use rustflow::algorithm::reduce::ReducePartitioner;
 use rustflow::algorithm::{make_for_each_task, make_reduce_task, make_transform_task};
@@ -487,6 +487,73 @@ worker_matrix! {
     }
 }
 
+// ----------------------------------------------------------------------------
+// This port's own fifth family
+// ----------------------------------------------------------------------------
+
+// Each of the five sweeps above, once more under [`SplittingPartitioner`]:
+// this suite swept upstream's four families and not the port's own fifth, so
+// its `drive_fold` could be replaced by `()` with all forty of these cases
+// passing (#480). `tests/find.rs`'s three splitting sweeps are the same
+// disposition one file along.
+
+fn reduce_min_splitting(workers: usize) {
+    reduce_min(workers, SplittingPartitioner::<DefaultClosureWrapper>::new);
+}
+fn reduce_sum_splitting(workers: usize) {
+    reduce_sum(workers, SplittingPartitioner::<DefaultClosureWrapper>::new);
+}
+fn transform_reduce_splitting(workers: usize) {
+    transform_reduce(workers, SplittingPartitioner::<DefaultClosureWrapper>::new);
+}
+fn binary_transform_reduce_splitting(workers: usize) {
+    binary_transform_reduce(workers, SplittingPartitioner::<DefaultClosureWrapper>::new);
+}
+fn reduce_by_index_sum_splitting(workers: usize) {
+    reduce_by_index_sum(workers, SplittingPartitioner::<DefaultClosureWrapper>::new);
+}
+
+worker_matrix! {
+    reduce_min_splitting {
+        reduce_min_splitting_1worker(1),
+        reduce_min_splitting_2workers(2),
+        reduce_min_splitting_3workers(3),
+        reduce_min_splitting_4workers(4),
+    }
+}
+worker_matrix! {
+    reduce_sum_splitting {
+        reduce_sum_splitting_1worker(1),
+        reduce_sum_splitting_2workers(2),
+        reduce_sum_splitting_3workers(3),
+        reduce_sum_splitting_4workers(4),
+    }
+}
+worker_matrix! {
+    transform_reduce_splitting {
+        transform_reduce_splitting_1worker(1),
+        transform_reduce_splitting_2workers(2),
+        transform_reduce_splitting_3workers(3),
+        transform_reduce_splitting_4workers(4),
+    }
+}
+worker_matrix! {
+    binary_transform_reduce_splitting {
+        binary_transform_reduce_splitting_1worker(1),
+        binary_transform_reduce_splitting_2workers(2),
+        binary_transform_reduce_splitting_3workers(3),
+        binary_transform_reduce_splitting_4workers(4),
+    }
+}
+worker_matrix! {
+    reduce_by_index_sum_splitting {
+        reduce_by_index_sum_splitting_1worker(1),
+        reduce_by_index_sum_splitting_2workers(2),
+        reduce_by_index_sum_splitting_3workers(3),
+        reduce_by_index_sum_splitting_4workers(4),
+    }
+}
+
 /// Upstream's `ClosureWrapper.Reduce.Static`/`.Dynamic`: the closure
 /// wrapper -- and so the merge it wraps -- runs exactly once per worker
 /// *task*, over that worker's whole share, for the static family; at most
@@ -631,6 +698,47 @@ worker_matrix! {
         closure_wrapper_transform_reduce_3workers(3),
         closure_wrapper_transform_reduce_4workers(4),
     }
+}
+
+/// A chunk size that covers the whole input folds it right here, under one
+/// call of `part`'s closure wrapper rather than one per worker, which is
+/// what `src/algorithm/reduce.rs`'s own module docs promise for
+/// `W <= 1 || N <= chunk_size()`.
+///
+/// The dynamic family is what makes the two sides of that short-circuit
+/// countable -- above the chunk size every worker gets a fold task and a
+/// wrapper call of its own -- and the sum is the same either way, which is
+/// why [`closure_wrapper_reduce`]'s own count could not read it (#480).
+#[test]
+fn a_covering_chunk_size_reduces_under_one_wrapper_call() {
+    const UPPER: i64 = 64;
+
+    let wrapper_called = Arc::new(AtomicUsize::new(0));
+    let called = Arc::clone(&wrapper_called);
+    let mut taskflow = Taskflow::new();
+    taskflow.emplace_runtime(move |rt: &mut Runtime<'_>| {
+        let called = Arc::clone(&called);
+        let wrapper = move |task: &mut dyn FnMut()| {
+            called.fetch_add(1, Ordering::Relaxed);
+            task();
+        };
+        let range: Vec<i64> = (0..UPPER).collect();
+        let mut result = 0_i64;
+        rt.reduce(
+            &range,
+            &mut result,
+            |a: &i64, b: &i64| a + b,
+            DynamicPartitioner::with_closure_wrapper(range.len(), wrapper),
+        );
+        assert_eq!(result, (UPPER - 1) * UPPER / 2);
+    });
+
+    Executor::new(4)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+
+    assert_eq!(wrapper_called.load(Ordering::Relaxed), 1);
 }
 
 /// The owned-data `AlgorithmBuilder` wrappers, exercised through
