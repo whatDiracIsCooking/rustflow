@@ -221,10 +221,22 @@ mod tests {
 
     /// `write_json_escaped` turns the characters JSON requires escaped into
     /// their escape sequences, and leaves everything else untouched.
+    ///
+    /// Two claims, because the escape table has two halves. The five
+    /// characters with an escape of their own go out as that escape. Every
+    /// other character below `0x20` goes out as `\u00xx`, and the first
+    /// character *above* that range -- a space -- goes out as itself: it is
+    /// the boundary rather than the set that the second half is about, a
+    /// writer that escapes one character too few breaking the document's own
+    /// syntax and one that escapes one too many silently renaming a task.
     #[test]
     fn json_escaping_covers_quotes_backslashes_and_control_characters() {
         let mut buffer = Vec::new();
         write_json_escaped(&mut buffer, "a\"b\\c\nd\te").unwrap();
         assert_eq!(String::from_utf8(buffer).unwrap(), "a\\\"b\\\\c\\nd\\te");
+
+        let mut buffer = Vec::new();
+        write_json_escaped(&mut buffer, "a\u{1}b\u{1f}c d").unwrap();
+        assert_eq!(String::from_utf8(buffer).unwrap(), "a\\u0001b\\u001fc d");
     }
 }
