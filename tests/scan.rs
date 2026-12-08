@@ -33,9 +33,11 @@
 //! included -- requires of `bop` before it may regroup the fold at a
 //! block boundary at all. Concatenation has no such defect.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustflow::Executor;
+use rustflow::observer::{Observer, TaskView, WorkerView};
 use rustflow::prelude::*;
 
 /// Upstream's own worker counts: `1, 2, 3, 4, 8, 12`.
@@ -584,4 +586,86 @@ fn transform_exclusive_scan_strings_pin_the_order() {
             );
         }
     }
+}
+
+// ----------------------------------------------------------------------------
+// This port's own: the two rounds of blocks a scan spawns, and the
+// short-circuit that spawns none
+// ----------------------------------------------------------------------------
+
+/// Counts the block tasks a scan spawns: each round of `scan_two_phase` puts
+/// its blocks in nodes of their own through [`Runtime::scope`], which an
+/// observer sees as [`TaskType::Async`] entries, where the runtime task
+/// driving the scan is a [`TaskType::Runtime`] one and is not counted.
+#[derive(Default)]
+struct BlockCounter {
+    /// Async entries seen so far.
+    entries: AtomicUsize,
+}
+
+impl Observer for BlockCounter {
+    fn set_up(&self, _num_workers: usize) {}
+
+    fn on_entry(&self, _worker: WorkerView<'_>, task: TaskView<'_>) {
+        if task.task_type() == TaskType::Async {
+            self.entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn on_exit(&self, _worker: WorkerView<'_>, _task: TaskView<'_>) {}
+}
+
+/// Scans `n` elements on a `workers`-wide pool, checks the result against
+/// [`serial_inclusive`] and reports how many block tasks the scan spawned.
+fn count_scan_blocks(workers: usize, n: usize) -> usize {
+    let executor = Executor::new(workers);
+    let counter = executor.make_observer(BlockCounter::default());
+
+    let input: Vec<i64> = (0..n).map(|i| i64::try_from(i % 10).unwrap()).collect();
+    let mut golden = vec![0_i64; n];
+    serial_inclusive(
+        &input,
+        &mut golden,
+        &|a: &i64, b: &i64| a + b,
+        &|x: &i64| *x,
+    );
+
+    let out = Arc::new(Mutex::new(vec![0_i64; n]));
+    let published = Arc::clone(&out);
+    let mut taskflow = Taskflow::new();
+    taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+        let mut buffer = vec![0_i64; input.len()];
+        runtime.inclusive_scan(&input, &mut buffer, |a: &i64, b: &i64| a + b);
+        *published.lock().expect("uncontended") = buffer;
+    });
+
+    executor.run(&taskflow).wait().expect("no task panicked");
+
+    assert_eq!(
+        *out.lock().expect("uncontended"),
+        golden,
+        "{workers} worker(s), n={n}"
+    );
+    counter.entries.load(Ordering::Relaxed)
+}
+
+/// The two-phase scan spawns one block task per worker in each of its two
+/// rounds -- the second round skipping block zero, which has no offset to
+/// add -- and the short-circuit it takes for one worker or for two elements
+/// or fewer spawns nothing at all, running the whole scan on the calling
+/// worker as its own docs say.
+///
+/// The sweeps above cannot see the difference: a scan of one or two elements
+/// run as two one-element blocks is still the right answer, so the mutant
+/// that `&&`s that condition passes every one of them (#479).
+#[test]
+fn the_two_phase_scan_spawns_one_block_task_per_worker_per_round() {
+    // Four workers over a hundred elements: four blocks, then the three of
+    // them that have an offset to add.
+    assert_eq!(count_scan_blocks(4, 100), 7);
+
+    // One worker, and the two sizes upstream's own `N <= 2` short-circuits.
+    assert_eq!(count_scan_blocks(1, 100), 0);
+    assert_eq!(count_scan_blocks(4, 2), 0);
+    assert_eq!(count_scan_blocks(4, 1), 0);
 }

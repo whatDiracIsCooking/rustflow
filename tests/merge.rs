@@ -27,9 +27,12 @@
 //!
 //! [`make_merge_task`]: rustflow::algorithm::merge::make_merge_task
 
+use std::cmp;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustflow::algorithm::merge::{make_merge_task, make_merge_task_by};
+use rustflow::observer::{Observer, TaskView, WorkerView};
 use rustflow::prelude::*;
 use rustflow::{Executor, Xorshift32};
 
@@ -293,4 +296,173 @@ fn empty_inputs_through_every_entry_point() {
         .wait()
         .expect("no task panicked");
     assert_eq!(*result.lock().expect("uncontended"), Vec::<i64>::new());
+}
+
+// ----------------------------------------------------------------------------
+// This port's own: the chunk tasks a merge spawns, and where a tie goes
+// ----------------------------------------------------------------------------
+
+/// Counts the chunk tasks a merge spawns: [`Runtime::scope`]'s own `spawn`
+/// puts each chunk but the last in a node of its own, which an observer sees
+/// as a [`TaskType::Async`] entry, where the runtime task driving the merge
+/// is a [`TaskType::Runtime`] one and is not counted.
+#[derive(Default)]
+struct ChildCounter {
+    /// Async entries seen so far.
+    entries: AtomicUsize,
+}
+
+impl Observer for ChildCounter {
+    fn set_up(&self, _num_workers: usize) {}
+
+    fn on_entry(&self, _worker: WorkerView<'_>, task: TaskView<'_>) {
+        if task.task_type() == TaskType::Async {
+            self.entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn on_exit(&self, _worker: WorkerView<'_>, _task: TaskView<'_>) {}
+}
+
+/// Merges `n1` sorted values with `n2` more on a `workers`-wide pool, checks
+/// the result against [`expected_merge`] and reports how many chunk tasks the
+/// merge spawned.
+fn count_merge_children(workers: usize, n1: usize, n2: usize) -> usize {
+    let executor = Executor::new(workers);
+    let counter = executor.make_observer(ChildCounter::default());
+
+    let mut rng = Xorshift32::new(600);
+    let data1 = random_sorted(&mut rng, n1);
+    let data2 = random_sorted(&mut rng, n2);
+    let expected = expected_merge(&data1, &data2, true);
+
+    let result = Arc::new(Mutex::new(Vec::new()));
+    let published = Arc::clone(&result);
+    let mut taskflow = Taskflow::new();
+    taskflow.emplace_runtime(move |rt: &mut Runtime<'_>| {
+        let mut out = vec![0_i64; data1.len() + data2.len()];
+        rt.merge(&data1, &data2, &mut out);
+        *published.lock().expect("uncontended") = out;
+    });
+
+    executor.run(&taskflow).wait().expect("no task panicked");
+
+    assert_eq!(
+        *result.lock().expect("uncontended"),
+        expected,
+        "{workers} worker(s), n1={n1}, n2={n2}"
+    );
+    counter.entries.load(Ordering::Relaxed)
+}
+
+/// A merge above its serial cutoff spawns one chunk task per worker but the
+/// last, which it runs inline -- upstream's own last-worker case -- and the
+/// two short-circuits it takes below that cutoff spawn none at all.
+///
+/// Every input in the sweeps above is `i64` and every assertion there is the
+/// merged output, which each of those four mutants leaves correct: moving the
+/// cutoff changes how many chunks there are, and inverting `curr_e >= total`
+/// changes which of them is the inline one, neither of which a merged `Vec`
+/// records (#479).
+#[test]
+fn a_merge_spawns_one_chunk_task_per_worker_but_the_last() {
+    assert_eq!(count_merge_children(4, 60, 36), 3);
+
+    // One worker, where there is nobody to spawn for, and a total at or
+    // below the worker count, where one serial merge is the whole job.
+    assert_eq!(count_merge_children(1, 60, 36), 0);
+    assert_eq!(count_merge_children(4, 2, 2), 0);
+}
+
+/// A value whose ordering ignores its payload: two of these compare `Equal`
+/// and are still told apart by `tag`, which is what makes "a tie goes to the
+/// left input" -- `std::merge`'s own guarantee, and what `|x, y| x < y`
+/// rather than `x <= y` is for -- something an assertion can read. Every
+/// element being `Equal` to every other, a `Vec<Tied>` of any length is
+/// sorted under any comparator, so both inputs below are legal merge inputs.
+#[derive(Clone, Copy, Debug)]
+struct Tied {
+    /// Which input this element came from, and where in it.
+    tag: u32,
+}
+
+impl PartialEq for Tied {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Tied {}
+
+impl PartialOrd for Tied {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Tied {
+    fn cmp(&self, _: &Self) -> cmp::Ordering {
+        cmp::Ordering::Equal
+    }
+}
+
+/// The tags, in output order, of a merge of `left` tied elements with
+/// `right` more through [`Runtime::merge`] -- the `Ord`-only entry point,
+/// whose own `|x, y| x < y` is the comparator under test.
+fn tied_merge_through_runtime(workers: usize, left: u32, right: u32) -> Vec<u32> {
+    let a: Vec<Tied> = (0..left).map(|tag| Tied { tag }).collect();
+    let b: Vec<Tied> = (0..right).map(|tag| Tied { tag: 1000 + tag }).collect();
+
+    let result = Arc::new(Mutex::new(Vec::new()));
+    let published = Arc::clone(&result);
+    let mut taskflow = Taskflow::new();
+    taskflow.emplace_runtime(move |rt: &mut Runtime<'_>| {
+        let mut out = vec![Tied { tag: 0 }; a.len() + b.len()];
+        rt.merge(&a, &b, &mut out);
+        *published.lock().expect("uncontended") = out.iter().map(|t| t.tag).collect();
+    });
+
+    Executor::new(workers)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+
+    result.lock().expect("uncontended").clone()
+}
+
+/// The same merge through [`make_merge_task`], which carries its own copy of
+/// that comparator.
+fn tied_merge_through_the_factory(workers: usize, left: u32, right: u32) -> Vec<u32> {
+    let a: Vec<Tied> = (0..left).map(|tag| Tied { tag }).collect();
+    let b: Vec<Tied> = (0..right).map(|tag| Tied { tag: 1000 + tag }).collect();
+
+    let executor = Executor::new(workers);
+    let (body, result) = make_merge_task(a, b);
+    executor.silent_async_runtime(body);
+    executor.wait_for_all();
+
+    result
+        .lock()
+        .expect("uncontended")
+        .iter()
+        .map(|t| t.tag)
+        .collect()
+}
+
+/// A tie between the two inputs goes to the left one, through both
+/// `Ord`-only entry points and down both of their paths: `std::merge`'s own
+/// guarantee, which is also what makes `co_rank`'s search monotonic. Sixty
+/// elements that all compare `Equal` to thirty-six more is the input that
+/// separates `x < y` from `x <= y`; every input in the sweeps above is `i64`,
+/// where two tied elements cannot be told apart once merged (#479).
+#[test]
+fn a_tie_between_the_two_inputs_goes_to_the_left_one() {
+    let expected: Vec<u32> = (0..60).chain(1000..1036).collect();
+
+    // Four workers, where the merge is chunked by co-rank, and one, where it
+    // is a single serial merge.
+    assert_eq!(tied_merge_through_runtime(4, 60, 36), expected);
+    assert_eq!(tied_merge_through_runtime(1, 60, 36), expected);
+    assert_eq!(tied_merge_through_the_factory(4, 60, 36), expected);
+    assert_eq!(tied_merge_through_the_factory(1, 60, 36), expected);
 }

@@ -3677,6 +3677,179 @@ the next pass does not answer them a fourth way (issues #129, #130, #133,
   and neither is a red one: delete the directory between the two, which is
   what this PR's own gate run did.
 
+  **#479's run over the five dense algorithm files adds seven entries to that
+  list, in two groups, and every other survivor it has is owed a test.**
+  `src/algorithm/{for_each_index,merge,index_range,find,scan}.rs` generate
+  **305** mutants, of which 199 are caught, **65 are missed**, 7 time out and
+  34 are unviable, over the six targets that own the five files. The
+  unfiltered re-measurement over the whole suite is what splits those 65, and
+  it splits them in one place: **eighteen are killed there, and
+  `tests/properties.rs` is the failing suite in all eighteen logs** -- the
+  proptest suite, which owns none of these five files and *draws* the input
+  that does the killing;
+  the other forty-seven are missed by the whole suite too, and all seven
+  timeouts still hang. All 65 are therefore owed a disposition -- fifty-eight
+  get one of the eleven cases and three worker-matrix sweeps this run's own
+  PR adds, in the suite that owns the file, and **seven are mutants no test
+  should kill**, in two groups that are each this entry's first reason: the
+  same program as the original. The after-run reports **0 missed of 298**,
+  and the only failing test in any of the fifty-eight logs is one of those
+  new cases.
+
+  **Six instances of one clamp, `if n < w { w = n }` read as `n <= w`.** Every
+  index-driven entry point makes upstream's own `W = std::min(W, N)` for
+  itself -- the three `make_*_task` factories and the three [`Runtime`]
+  methods beside them -- and `<=` for that `<` adds exactly one case, `n == w`,
+  where the body assigns `w` the value it already has. The `==` and `>`
+  mutants of the same six expressions are *not* here and are this group's
+  control: `==` leaves the clamp out when `n < w`, so a dynamic partitioner
+  builds a chunk task per worker where there are fewer indices than workers,
+  and `>` clamps the wrong way, building one per *index* however few workers
+  there are. All twelve are caught -- eleven by
+  `every_entry_point_dispatches_one_chunk_task_per_worker_up_to_the_index_count`,
+  and `>` in `make_for_each_index_task` by
+  `closure_wrapper_for_each_index_dynamic_runs_at_most_once_per_worker`, which
+  was already there and is why one of the six was caught in the first run
+  where its five siblings were not.
+
+  **A guard over a call that is a no-op without it, in its fifth instance.**
+  `Runtime::transform_exclusive_scan` writes `out[0] = init` and then, under
+  `if n > 1`, scans `&input[..n - 1]` into `&mut out[1..]`; `>=` for that `>`
+  adds the case `n == 1`, where both of those slices are empty and
+  `scan_two_phase` returns at its own `if n == 0`. The `==` and `<` mutants of
+  the same comparison are different programs and are caught.
+
+  **What the other survivors were, and the four shapes worth recording.**
+
+  - **A case that shows a borrow compiles says nothing about the walk.**
+    Sixteen mutants are the three `Runtime` methods' own bodies and
+    arithmetic, and the first three of them are `Runtime::for_each_index`,
+    `Runtime::for_each_by_index` and `Runtime::for_each_by_index_nd` each
+    replaced by `()`. The three cases that called them --
+    `runtime_for_each_index_lets_the_body_borrow_its_own_frame` and its two
+    neighbours in that file's own test module -- pass a body that discards
+    its argument (`let _ = i;`, `let _ = chunk.size();`), because what they
+    were written for is the one thing a `Runtime` method offers that a
+    factory does not: a closure that borrows the calling body's frame
+    instead of owning everything it touches.
+    That is a claim about the type system, and it is satisfied by a method
+    that does nothing at all, which is why every mutant of these three
+    methods' index arithmetic survived beside the three empty bodies. It is
+    #477's `choose_pivot` in a new place -- a case that asserted a property
+    where the function promises a value. All sixteen are the eighteen above
+    bar two: `tests/properties.rs` does walk these methods and does assert
+    the indices, so what it kills them by is a drawn `(begin, end, step,
+    workers, chunk)`, and whether a draw reaches the serial arm at all is the
+    draw's business. That is the same disposition #477 wrote for the one
+    survivor of its run with a consequence -- the kill exists, the pin does
+    not -- so the three cases this PR adds name the walk instead: which
+    indices were visited, by what step, and which sub-range each chunk was
+    handed, down the serial arm and the dispatched one both. One level out
+    from those three unit cases sit two doc examples of the same shape:
+    `Runtime::for_each_index`'s own example reads the walk it performed,
+    while `for_each_by_index`'s and `for_each_by_index_nd`'s pass a body that
+    discards its chunk and then assert `seen == 1` on a counter incremented
+    beside the call. They stand as they are -- a doc example is a
+    documentation change, and what was missing is a case in the owning
+    suite -- and they are recorded here because they are where a reader looks
+    for the walk next.
+  - **How the work is divided is observable here, and this port promises it.**
+    Thirty-eight mutants move the division of work without changing any
+    output: the serial short-circuit `w <= 1 || n <= part.chunk_size()` in all
+    six index-driven entry points and its equivalents in
+    `Runtime::merge_by`, `find_impl`, `reduce_impl` and `scan_two_phase`; the
+    `curr_b` bookkeeping and the `w + 1 == w_total` test that decide which
+    chunk task runs inline on the calling worker; and `merge_by`'s own
+    `curr_e >= total`. #274's `partitioner.rs:429:22` entry is the precedent
+    for telling this shape from an equivalent mutant, and these fall on the
+    other side of that line from its six: what each of them changes is the
+    *number of chunk tasks*, or *which* of them runs inline, and both are
+    things this port's own docs promise -- `IndexDispatch::dispatch`'s that
+    `make_body` is called once per worker, each entry point's that `W <= 1`
+    or a covering chunk size runs the body "right here", `scan.rs`'s that the
+    two rounds of blocks happen "when there is more than one worker and
+    `input.len() > 2`", and `merge.rs`'s module docs that the merged output
+    is split into "`W` equal contiguous chunks, one per worker", the last of
+    which the branch's own comment runs inline rather than spawning only to
+    join. An observer counts them, so
+    the disposition is a test and not a pattern: the chunk tasks through a
+    counting closure wrapper, and the async entries a run produces through an
+    `Observer`, which is #477's
+    `the_serial_short_circuits_spawn_nothing` applied to four more
+    algorithms.
+  - **A tie between a merge's two inputs goes left, and `i64` cannot show
+    it.** `Runtime::merge` and `make_merge_task` each pass their `_by` sibling
+    `|x, y| x < y`, upstream's `std::less<>`, and `<=` for that `<` sends a
+    tie to the *right* input instead -- which is a different permutation of
+    the same multiset, so every assertion in `tests/merge.rs` holds: its
+    inputs are `i64`, where two tied elements are indistinguishable once
+    merged. `std::merge` guarantees the left input wins a tie and co-rank's
+    monotonicity rests on the same strictness, so the disposition is a test
+    with a value whose `Ord` ignores a payload the assertion reads.
+  - **A fifth partitioner family reached only by a proptest draw.**
+    `SplittingPartitioner`'s `drive_find` and `drive_reduce` can both be
+    replaced by `()` with all 111 cases of `tests/find.rs` passing: that
+    suite sweeps the static, guided, dynamic and random families and not this
+    one, which is upstream's four plus this port's own. These are the other
+    two of the eighteen, and the draw is even plainer here than it is above:
+    `tests/properties.rs`'s `find_if_and_find_if_not_match_iterator_position`
+    and `min_and_max_element_match_iterator_min_and_max` pick one of the five
+    families per case, so what reaches this one at all is a one-in-five draw
+    repeated. So the disposition is the three sweeps this PR adds to the
+    owning suite, one per case function it already has, and not the draw.
+
+    Adding them turned up **a fifth finding, in a case upstream wrote and
+    this suite translated**: of the three sweeps, the `find_if` one did
+    *not* kill `drive_find -> ()` and the other two did. Upstream's
+    `test_find_if<P>` searches its randomized input for the value `5`,
+    expecting to find it; this port draws that input from `Xorshift64`
+    rather than `rand()` for determinism, and at the seed it had, **`5`
+    never appears at any of the seven lengths** -- so `expected_hit` was
+    `None` beside the `expected_miss` the case already asserts is `None`,
+    and all thirty-two of its cells asserted only that nothing was found.
+    A `drive_find` that finds nothing is exactly what that passes. The fix
+    is one seed (`0xF1D0_001A`, which puts a `5` at positions 5, 24, 97 and
+    754 of the four lengths wide enough to hold one) plus the assertion that
+    keeps it from degenerating again, `expected_hit.is_some()` wherever
+    `2 * n >= 5`; the `find_if` sweep then kills the mutant too, which is
+    the evidence that the case now exercises the path it names. The fifth
+    family also gets the fourth case its four siblings have,
+    `find_if_reports_the_earliest_match_splitting`, whose input names its
+    matches rather than drawing them.
+
+  **The 34 unviable are two facts, and the first of them is worth a line of
+  its own.** `IndexInt`'s supertraits are `Copy + Ord + Debug + Add + Mul`,
+  with no `Sub`, no `Div` and no `Default`, so `+` read as `-` and `*` read as
+  `/` **do not compile** anywhere an index is computed, and neither does
+  `Default::default()` for a `T`, an `IndexRange<T>` or an
+  `IndexRanges<T, N>`. That accounts for 25 of the 34, and it is the one place
+  in this series where "no test should kill it" and "no test could" coincide:
+  the off-by-one class this issue was written to hunt is answered, in the
+  index arithmetic itself, by a trait bound rather than by a case. The other
+  nine are three types with no constructible `Default` -- `MutexGuard`,
+  `Vec<&mut [T]>` and `ChunkTask<'env>` -- which is #434's shape for
+  `runtime_async.rs` and #478's for `data_pipeline.rs`.
+
+  **The seven timeouts are detection, and all seven are `merge.rs`.** Five are
+  `co_rank`'s binary search with an index that stops moving in a loop whose
+  condition the mutation leaves alone -- `while low < high` read as
+  `low <= high`, the midpoint `low + (high - low) / 2` read as
+  `low * ((high - low) / 2)` or `low + (high / low) / 2`, and `low = i + 1`
+  read as `i - 1` or `i * 1` -- and two are the chunk loop's own
+  `while curr_b < total` read as `<=`, which hands out a zero-length chunk for
+  ever, and `curr_b + chunk_size` read as `curr_b * chunk_size`, which is zero
+  on the first turn. Each was re-run alone and unfiltered over the whole suite
+  at `--timeout 300`, fifteen times that baseline's own 20 s test phase, and
+  every one still hangs.
+
+  **`index_range.rs` has no survivor at all**, which is #478's finding in a
+  second place: 37 caught and 17 unviable of 54, nothing missed and nothing
+  timed out. Its suite pins every value the file computes -- `distance` and
+  `is_index_range_invalid` over both signs and both signednesses,
+  `discrete_domain` against an enumerated walk at rank 1 and rank N -- so a
+  reader who looks for an `index_range.rs` line in `.cargo/mutants.toml` and
+  finds none should read that as measured rather than as unmeasured.
+
 - **Four API-shape questions the friction log left open are all "keep", and
   the reasons are here rather than in code** (issue #260).
 

@@ -166,4 +166,24 @@ exclude_re = [
     'algorithm/sort\.rs:530:37: replace \+ with - in sort_loop',
     'algorithm/sort\.rs:530:37: replace \+ with \* in sort_loop',
     'algorithm/sort\.rs:542:21: replace > with >= in sort_loop',
+    # The index-driven family's worker clamp, `if n < w { w = n }`, in each of
+    # the six entry points that makes it: `<=` for that `<` assigns `w` its
+    # own value in the one case it adds, `n == w`. The `==` and `>` mutants of
+    # the same six expressions are different programs -- one dispatches more
+    # tasks than there are indices, the other one per index however few
+    # workers there are -- and all twelve are caught, six of them by
+    # `every_entry_point_dispatches_one_chunk_task_per_worker_up_to_the_index_count`
+    # and `>` in `make_for_each_index_task` by the closure-wrapper case that
+    # was already there. The three `Runtime` patterns stop before the
+    # apostrophe of `Runtime<'rt>`, which a TOML literal string cannot carry.
+    'algorithm/for_each_index\.rs:501:14: replace < with <= in make_for_each_index_task',
+    'algorithm/for_each_index\.rs:585:14: replace < with <= in make_for_each_by_index_task',
+    'algorithm/for_each_index\.rs:666:20: replace < with <= in make_for_each_by_index_nd_task',
+    'algorithm/for_each_index\.rs:756:14: replace < with <= in Runtime',
+    'algorithm/for_each_index\.rs:828:14: replace < with <= in Runtime',
+    'algorithm/for_each_index\.rs:902:20: replace < with <= in Runtime',
+    # The guard over an exclusive scan's one inclusive call, whose extra case
+    # hands that call an empty input and an empty output. The `==` and `<`
+    # mutants of the same comparison are different programs and are caught.
+    'algorithm/scan\.rs:353:14: replace > with >= in Runtime',
 ]
