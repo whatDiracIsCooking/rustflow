@@ -119,4 +119,51 @@ exclude_re = [
     # The `!=` mutant of the same line is a different program and is caught.
     'executor/runtime\.rs:249:53: replace & with \| in enter',
     'executor/runtime\.rs:249:53: replace & with \^ in enter',
+    # pdqsort's two scans, each a single comparison from the original.
+    # `cur / 1` for `cur - 1` leaves `pos == cur`, and the loop below it walks
+    # the extra turn whose comparison the `if` above has already made, down to
+    # the same `pos`. `first <= last` in `partition_right`'s guarded leftward
+    # scan sets `last = 0` and compares the pivot with itself where the
+    # original stops at `last = 1`; the pivot lands at `first - 1 == 0` and
+    # `already_partitioned` is true either way. The `==` and `>` mutants of
+    # that same comparison are different programs and are caught.
+    'algorithm/sort\.rs:246:31: replace - with / in insertion_sort',
+    'algorithm/sort\.rs:284:21: replace < with <= in partition_right',
+    # Which of the loop's two small-range arms sorts a range of twenty-four
+    # elements, or of fewer, where both of them sort it. The `>` mutant of the
+    # same comparison is *not* here: it insertion-sorts every range above the
+    # threshold, which is the quadratic path, and it is killed by
+    # `a_range_above_the_cutoff_is_partitioned_into_child_tasks` -- the only
+    # thing wrong with that program being a cost no other assertion reads.
+    'algorithm/sort\.rs:481:14: replace < with == in sort_loop',
+    'algorithm/sort\.rs:481:14: replace < with <= in sort_loop',
+    # The balance test and the bad-partition budget. Every arm a mutant here
+    # can send a range down ends in a sort, so what they change is the
+    # pattern-defeating guarantee on #428's adversary rather than any output.
+    # The `>` mutant of each comparison and the `*` mutant of each division
+    # are *not* here: those make a balanced partition count as unbalanced,
+    # and all four fail
+    # `an_already_sorted_range_costs_a_linear_number_of_comparisons`.
+    'algorithm/sort\.rs:479:28: replace - with \+ in sort_loop',
+    'algorithm/sort\.rs:510:27: replace - with \+ in sort_loop',
+    'algorithm/sort\.rs:510:39: replace - with \+ in sort_loop',
+    'algorithm/sort\.rs:510:39: replace - with / in sort_loop',
+    'algorithm/sort\.rs:513:21: replace < with == in sort_loop',
+    'algorithm/sort\.rs:513:21: replace < with <= in sort_loop',
+    'algorithm/sort\.rs:513:25: replace / with % in sort_loop',
+    'algorithm/sort\.rs:513:29: replace \|\| with && in sort_loop',
+    'algorithm/sort\.rs:513:42: replace < with == in sort_loop',
+    'algorithm/sort\.rs:513:42: replace < with <= in sort_loop',
+    'algorithm/sort\.rs:513:46: replace / with % in sort_loop',
+    'algorithm/sort\.rs:516:28: replace <= with > in sort_loop',
+    'algorithm/sort\.rs:521:25: replace -= with \+= in sort_loop',
+    'algorithm/sort\.rs:521:25: replace -= with /= in sort_loop',
+    # Three ranges extended by an element already in its place -- the pivot
+    # `partition_left` has just made the strict minimum of what follows it, or
+    # that pivot and the element below it -- and one spawn of a left partition
+    # of one element, whose sort is a no-op.
+    'algorithm/sort\.rs:503:35: replace \+ with \* in sort_loop',
+    'algorithm/sort\.rs:530:37: replace \+ with - in sort_loop',
+    'algorithm/sort\.rs:530:37: replace \+ with \* in sort_loop',
+    'algorithm/sort\.rs:542:21: replace > with >= in sort_loop',
 ]

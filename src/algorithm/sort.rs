@@ -794,6 +794,62 @@ mod tests {
         }
     }
 
+    /// A permutation of `0..n`: `7919` is prime and so coprime with every `n`
+    /// below, which makes `i * 7919 % n` a bijection, and the values are
+    /// therefore distinct -- what makes the median of a sampled triple one
+    /// index rather than a choice between equal elements.
+    fn scattered_permutation(n: usize) -> Vec<i64> {
+        (0..n)
+            .map(|i| i64::try_from((i * 7919) % n).expect("n is small"))
+            .collect()
+    }
+
+    /// The median of [`choose_pivot`]'s own sample, computed by sorting each
+    /// triple with `std` instead of through [`median3_index`]: Tukey's
+    /// ninther over the nine positions above [`NINTHER_THRESHOLD`] -- the
+    /// medians of `0, n/8, n/4`, of `mid - n/8, mid, mid + n/8` and of
+    /// `n-1-n/4, n-1-n/8, n-1`, then the median of those three -- and the
+    /// median of `0, mid, n-1` at or below it.
+    fn median_of_the_sample(data: &[i64]) -> usize {
+        let n = data.len();
+        let mid = n / 2;
+        let median_of = |a: usize, b: usize, c: usize| {
+            let mut triple = [a, b, c];
+            triple.sort_unstable_by_key(|&index| data[index]);
+            triple[1]
+        };
+
+        if n > NINTHER_THRESHOLD {
+            let eighth = n / 8;
+            let quarter = n / 4;
+            median_of(
+                median_of(0, eighth, quarter),
+                median_of(mid - eighth, mid, mid + eighth),
+                median_of(n - 1 - quarter, n - 1 - eighth, n - 1),
+            )
+        } else {
+            median_of(0, mid, n - 1)
+        }
+    }
+
+    /// [`choose_pivot`] against that sample at both of its branches and on
+    /// the boundary between them: [`NINTHER_THRESHOLD`] is the widest range
+    /// the plain median-of-three takes and one more the narrowest the ninther
+    /// takes, and `500` and `1000` are wide enough that the eighth and the
+    /// quarter of the range are positions of their own (#477).
+    #[test]
+    fn choose_pivot_picks_the_median_of_its_sample_on_both_sides_of_the_threshold() {
+        let cmp = i64::cmp;
+        for &n in &[3, 24, NINTHER_THRESHOLD, NINTHER_THRESHOLD + 1, 500, 1000] {
+            let data = scattered_permutation(n);
+            assert_eq!(
+                choose_pivot(&data, &cmp),
+                median_of_the_sample(&data),
+                "n = {n}"
+            );
+        }
+    }
+
     /// Checks [`partition_right`]'s postcondition and returns the pivot
     /// value, so that each case below states only what is specific to it.
     fn check_partition_right(data: &mut [i64], expected_pivot: i64) -> (usize, bool) {
@@ -923,6 +979,43 @@ mod tests {
         assert_eq!(recovered, (0..40).collect::<Vec<i64>>());
     }
 
+    /// The boundary [`insertion_sort`]'s budget is stated at -- *more than*
+    /// `move_budget` elements shifted, not that many -- from both sides: a
+    /// range whose one out-of-place element shifts exactly
+    /// [`PARTIAL_INSERTION_SORT_LIMIT`] of them is sorted and reported
+    /// sorted, and the same range with one more element to pass gives up
+    /// (#477).
+    #[test]
+    fn insertion_sort_sorts_at_exactly_its_budget_and_gives_up_one_shift_past_it() {
+        let cmp = i64::cmp;
+        let budget = i64::try_from(PARTIAL_INSERTION_SORT_LIMIT).expect("the budget is small");
+
+        // `0` sits just past `budget` greater elements, so placing it shifts
+        // exactly that many and the pass carries on to the sorted tail.
+        let mut exactly: Vec<i64> = (1..=budget).collect();
+        exactly.push(0);
+        exactly.extend(budget + 1..40);
+        let mut expected = exactly.clone();
+        expected.sort_unstable();
+        assert!(insertion_sort(
+            &mut exactly,
+            &cmp,
+            PARTIAL_INSERTION_SORT_LIMIT
+        ));
+        assert_eq!(exactly, expected);
+
+        // One greater element more to pass, and the shift costs one more than
+        // the budget allows.
+        let mut past: Vec<i64> = (1..=budget + 1).collect();
+        past.push(0);
+        past.extend(budget + 2..40);
+        assert!(!insertion_sort(
+            &mut past,
+            &cmp,
+            PARTIAL_INSERTION_SORT_LIMIT
+        ));
+    }
+
     /// [`break_patterns`] over every branch of its index arithmetic -- a
     /// side too short to shuffle, one long enough for two swaps, one long
     /// enough for six -- checking what the function promises its caller: the
@@ -966,6 +1059,69 @@ mod tests {
                 left_len >= INSERTION_SORT_THRESHOLD || right_len >= INSERTION_SORT_THRESHOLD,
                 "(n, pivot) = ({n}, {pivot})"
             );
+        }
+    }
+
+    /// The index pairs upstream's `highly_unbalanced` branch swaps, as its own
+    /// expressions read them: `iter_swap(begin, begin + l_size / 4)` and
+    /// `iter_swap(pivot_pos - 1, pivot_pos - l_size / 4)` for a side at least
+    /// `insertion_sort_threshold` long, four more either side of those for one
+    /// past `ninther_threshold`, and the mirror of all six on the right, where
+    /// `end - 1` and `end - r_size / 4` are the outermost pair.
+    fn upstream_shuffle(n: usize, pivot: usize) -> Vec<(usize, usize)> {
+        let left_len = pivot;
+        let right_len = n - pivot - 1;
+        let mut pairs = Vec::new();
+
+        if left_len >= INSERTION_SORT_THRESHOLD {
+            let quarter = left_len / 4;
+            pairs.push((0, quarter));
+            pairs.push((pivot - 1, pivot - quarter));
+            if left_len > NINTHER_THRESHOLD {
+                pairs.push((1, quarter + 1));
+                pairs.push((2, quarter + 2));
+                pairs.push((pivot - 2, pivot - (quarter + 1)));
+                pairs.push((pivot - 3, pivot - (quarter + 2)));
+            }
+        }
+
+        if right_len >= INSERTION_SORT_THRESHOLD {
+            let quarter = right_len / 4;
+            pairs.push((pivot + 1, pivot + 1 + quarter));
+            pairs.push((n - 1, n - quarter));
+            if right_len > NINTHER_THRESHOLD {
+                pairs.push((pivot + 2, pivot + 2 + quarter));
+                pairs.push((pivot + 3, pivot + 3 + quarter));
+                pairs.push((n - 2, n - (1 + quarter)));
+                pairs.push((n - 3, n - (2 + quarter)));
+            }
+        }
+
+        pairs
+    }
+
+    /// [`break_patterns`] against that list, which says which elements move
+    /// where the case above says only that something moved. Two ranges: one
+    /// whose sides are both just past [`NINTHER_THRESHOLD`], so that all
+    /// twelve swaps happen and the right side's length is three above a
+    /// multiple of four -- where an off-by-one in it moves that side's
+    /// quarter -- and one whose sides are both exactly that threshold, where
+    /// the wider six are not performed at all (#477).
+    #[test]
+    fn break_patterns_performs_exactly_upstreams_swaps() {
+        for &(n, pivot) in &[(261usize, 129usize), (257, 128)] {
+            let original: Vec<i64> = (0..n)
+                .map(|v| i64::try_from(v).expect("n is small"))
+                .collect();
+
+            let mut expected = original.clone();
+            for (a, b) in upstream_shuffle(n, pivot) {
+                expected.swap(a, b);
+            }
+
+            let mut data = original;
+            break_patterns(&mut data, pivot);
+            assert_eq!(data, expected, "(n, pivot) = ({n}, {pivot})");
         }
     }
 

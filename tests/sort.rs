@@ -21,10 +21,19 @@
 //! type here too, so it always takes the full recursive, parallel path.
 //! Which bucket a given `T` actually lands in is therefore not this file's
 //! concern, unlike the module's own unit tests.
+//!
+//! The three cases under the last banner are **not** upstream's. They are this
+//! port's own, and what they pin is the shape of the recursion rather than its
+//! answer: whether a range above the cutoff is partitioned across tasks at
+//! all, whether the two serial short-circuits spawn anything, and one input
+//! shape neither suite had -- a range already partitioned around its pivot
+//! whose right half is not sorted (#477).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustflow::algorithm::{make_sort_by_task, make_sort_task};
+use rustflow::observer::{Observer, TaskView, WorkerView};
 use rustflow::prelude::*;
 use rustflow::{Executor, Runtime};
 
@@ -394,6 +403,118 @@ fn flow_builder_sort_by_locks_and_runs_with_a_custom_comparator() {
     taskflow.sort_by(Arc::clone(&data), |a: &i64, b: &i64| b.cmp(a));
 
     Executor::new(3).run(&taskflow).wait().expect("no panic");
+
+    assert_eq!(*data.lock().expect("uncontended"), expected);
+}
+
+// ----------------------------------------------------------------------------
+// This port's own: the shape of the recursion, and one input shape upstream's
+// cases do not have
+// ----------------------------------------------------------------------------
+
+/// Counts the child tasks a sort spawns: `Scope::spawn_runtime` puts each
+/// left partition in a node of its own, which an observer sees as a
+/// [`TaskType::Async`] entry, where the runtime task driving the sort is a
+/// [`TaskType::Runtime`] one and is not counted.
+#[derive(Default)]
+struct ChildCounter {
+    /// Async entries seen so far.
+    entries: AtomicUsize,
+}
+
+impl Observer for ChildCounter {
+    fn set_up(&self, _num_workers: usize) {}
+
+    fn on_entry(&self, _worker: WorkerView<'_>, task: TaskView<'_>) {
+        if task.task_type() == TaskType::Async {
+            self.entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn on_exit(&self, _worker: WorkerView<'_>, _task: TaskView<'_>) {}
+}
+
+/// Sorts `n` scattered `i64`s on a `workers`-wide pool, checks the result and
+/// reports how many child tasks the sort spawned.
+fn count_sort_children(workers: usize, n: usize) -> usize {
+    let executor = Executor::new(workers);
+    let counter = executor.make_observer(ChildCounter::default());
+
+    let raw = scattered(n, 1000);
+    let mut expected = raw.clone();
+    expected.sort_unstable();
+
+    let data = Arc::new(Mutex::new(raw));
+    let mut taskflow = Taskflow::new();
+    {
+        let data = Arc::clone(&data);
+        taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+            runtime.sort(&mut data.lock().expect("uncontended"));
+        });
+    }
+    executor.run(&taskflow).wait().expect("no task panicked");
+
+    assert_eq!(*data.lock().expect("uncontended"), expected, "n = {n}");
+    counter.entries.load(Ordering::Relaxed)
+}
+
+/// Above the cutoff, and with workers to spend on it, the sort really does
+/// partition across tasks -- which is the whole of what `Runtime::sort` does
+/// that `[T]::sort_unstable` does not. A lower bound rather than a count,
+/// because a child that spawns in turn is entered again (#477).
+#[test]
+fn a_range_above_the_cutoff_is_partitioned_into_child_tasks() {
+    assert!(count_sort_children(4, 50_000) > 0);
+}
+
+/// And the two short-circuits `Runtime::sort_by` takes ahead of all that
+/// spawn nothing at all: one worker, where there is nobody to spawn for, and
+/// a range at or below the cutoff, where the serial sort is the cheaper
+/// program. `100` is below every bucket the cutoff table can return and
+/// `50_000` is above all of them, so neither case depends on which bucket
+/// `i64` lands in (#477).
+#[test]
+fn the_serial_short_circuits_spawn_nothing() {
+    assert_eq!(count_sort_children(1, 50_000), 0);
+    assert_eq!(count_sort_children(4, 100), 0);
+}
+
+/// An already-partitioned range whose right half is *not* sorted, which is
+/// the shape that turns on the second of the two partial insertion sorts the
+/// recursion runs over a balanced partition: it may report the range finished
+/// only when both halves came back sorted, and here the left half does and
+/// the right half does not. A sorted range with twelve adjacent
+/// transpositions in its upper quarter is such an input -- twelve being past
+/// the eight-element budget that pass gives up at -- and upstream's cases
+/// have no input of this shape, each of them being sorted, reversed,
+/// scattered or of few distinct values throughout (#477).
+#[test]
+fn a_partitioned_range_whose_right_half_is_unsorted_still_sorts() {
+    let n = 50_000usize;
+    let mut raw: Vec<i64> = (0..n)
+        .map(|i| i64::try_from(i).expect("n is small"))
+        .collect();
+    for k in 0..12 {
+        let index = n * 3 / 4 + k * 10;
+        raw.swap(index, index + 1);
+    }
+
+    let mut expected = raw.clone();
+    expected.sort_unstable();
+
+    let data = Arc::new(Mutex::new(raw));
+    let mut taskflow = Taskflow::new();
+    {
+        let data = Arc::clone(&data);
+        taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+            runtime.sort(&mut data.lock().expect("uncontended"));
+        });
+    }
+
+    Executor::new(4)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
 
     assert_eq!(*data.lock().expect("uncontended"), expected);
 }

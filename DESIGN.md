@@ -3426,6 +3426,167 @@ the next pass does not answer them a fourth way (issues #129, #130, #133,
     sort, and it is the sort a 300 s timeout finds rather than a failing
     assertion, so the registration is now asserted on a real pool instead.
 
+  **#477's run over `src/algorithm/sort.rs` adds twenty-two entries, in four
+  groups that are this file's own, and the rest of its survivors are tests.**
+  The crate's largest file by mutant count generates **254** of them, of which
+  178 are caught, 9 time out and **67 survive**; none is unviable, nothing in
+  a hand-ported pdqsort needing a `Default` it has not got. Sixty-eight
+  survive once the unfiltered re-measurement is in: one of the nine timeouts
+  finishes the whole suite in 108 s at `-t 300` with nothing failing, which is
+  what re-running a timeout before believing it is for and is the quadratic
+  mutant two groups below. Forty-six of the sixty-eight are killed by the six
+  cases this run's own PR adds, and
+  twenty-two are mutants no test should kill, for a reason this list has not
+  needed before: **every arm of the sort loop is itself a sort.** A mutant
+  that moves a range from one arm to another, or that changes when the budget
+  choosing between them is spent, leaves the same permutation behind and
+  differs from the original in cost alone -- and only on an input the suite
+  does not have, which is #428's adversary rather than a case.
+
+  **Two scans a single comparison apart.** `insertion_sort`'s
+  `let mut pos = cur - 1` as `cur / 1` leaves `pos == cur`, and the
+  `while pos > 0 && comp(data[cur], data[pos - 1])` below it then takes one
+  more turn -- the turn whose comparison the `if` above has already made,
+  which is why both walk down to the same `pos`, rotate the same range and
+  add the same `cur - pos` to the shift count. `partition_right`'s guarded
+  leftward scan, `while first < last` as `first <= last` in its `first == 1`
+  arm, buys one more iteration and only where it has already walked down to
+  `last == 1`: it sets `last = 0` and compares the pivot with itself, which
+  is `Equal` and not `Less`, so the loop ends with `last == 0` where the
+  original ends with `last == 1`. `already_partitioned = first >= last` is
+  true either way, the swap loop's own `first < last` is false either way,
+  and the pivot's resting place `first - 1` is `0` either way. The `==` and
+  `>` mutants of that same comparison are different programs and are caught.
+
+  **Which arm sorts a range, where both arms sort it.**
+  `if n < INSERTION_SORT_THRESHOLD` as `n == 24` or `n <= 24` moves the
+  ranges of exactly twenty-four elements, or of fewer than twenty-four, from
+  the insertion sort to the `sort_unstable_by` three lines below it. Both
+  sort; upstream's reason for having two is that insertion sort is faster at
+  that size, not that it is the only one that works there. The `>` mutant of
+  the same comparison is *not* here and is this group's control from an
+  unexpected direction: it insertion-sorts every range *above* the threshold,
+  which is the quadratic path, and it is not detection but a survivor -- the
+  filtered selection reported a timeout at 60 s, and the whole suite at 300 s
+  sorts 50 000 elements by insertion in 108 s and asserts nothing about having
+  done so. What kills it is the observer case below, the spawn count being the
+  one thing that separates "sorted serially" from "sorted in parallel".
+
+  **The balance test and the bad-partition budget, which is #428's entry one
+  level up.** Fourteen mutants move when a partition counts as badly
+  unbalanced (`left_len < n / 8 || right_len < n / 8` read with `==`, `<=`,
+  `%` or `&&`, and the `n` and the `right_len` the two comparisons are over),
+  when the guaranteed fallback is taken (`bad_allowed <= 1` as `> 1`) and
+  whether the budget is ever spent (`bad_allowed -= 1` as `+=` or `/=`).
+  Every one of them leaves a correctly sorted range, because each arm a
+  mutant can send a range down ends in a sort: `break_patterns` shuffles and
+  the loop recurses into both halves, or `sort_unstable_by` finishes the
+  range outright. What they cost is the pattern-defeating guarantee, and the
+  input that can tell is the one **#428** already records this file has no
+  case for -- the adversary that wins `ilog2(n) - 1` partitions worse than
+  1:8 in a row against a median-of-ninther pivot, with `break_patterns`
+  reshuffling both sides between consecutive attempts. The three mutants of
+  the budget itself are each simpler than "the fallback moves", and none can
+  underflow it: `bad_allowed <= 1` as `> 1` returns before the decrement on
+  every range above the cutoff, where `ilog2(n)` is at least seven, so the
+  decrement is dead and the program is "fall back on the first unbalanced
+  partition, always"; and `-= 1` as `+=` or `/=` is its mirror, a budget that
+  never falls and so a fallback never taken. Four mutants of the
+  same expression are *not* here, and they are this group's control: the `>`
+  mutant of each comparison and the `*` mutant of each division make a
+  *balanced* partition count as unbalanced, which costs an already sorted
+  range its linear comparison count, and all four fail
+  `an_already_sorted_range_costs_a_linear_number_of_comparisons` by name.
+
+  **Three ranges extended by an element already in its place, and one spawn
+  of a range with nothing to sort.** `let pivot_pos = begin +
+  partition_left(..)` as `begin * ..` is `pivot_pos - 1`, `begin` being `1`
+  on the only path that reaches it, so the next turn of the loop is handed a
+  range one element longer whose extra element is the pivot --
+  which `partition_left` has just made the strict minimum of everything above
+  it, and which therefore stays where it is. `&mut data[pivot_pos + 1..]` as
+  `pivot_pos - 1` or `pivot_pos * 1` extends the right half's partial
+  insertion sort by the pivot, or by the pivot and the element below it,
+  neither of which is greater than anything in that half: the pass makes the
+  same comparisons bar one or two, shifts nothing extra and returns the same
+  answer. And `if left_len > 1` as `>= 1` spawns a child for a left partition
+  of one element, whose `sort_range` insertion-sorts a range of one and
+  returns. Each costs a comparison or a task and changes nothing a caller can
+  read.
+
+  **What the other forty-six were, and the two shapes worth recording.**
+  Twelve are `choose_pivot`'s sample and twenty-seven are `break_patterns`'
+  index arithmetic -- two cases that asserted a property where the function
+  promises a value, and both are widened rather than replaced. One is
+  `insertion_sort`'s budget boundary, `shifted > move_budget` as `>=`, which
+  gives up on the range that shifts exactly the budget where the doc comment
+  says *more than* it:
+  `insertion_sort_sorts_at_exactly_its_budget_and_gives_up_one_shift_past_it`
+  asserts both sides of that boundary. Five are the serial short-circuits and
+  the quadratic mutant above -- `num_workers() <= 1 || data.len() <= cutoff`,
+  the `n <= cutoff` leaf inside the loop, and the insertion-sort threshold
+  read as `>` -- each of which a mutant makes *always* or *never* serial, and
+  each of which sorts correctly either way: what they change is whether the
+  sort partitions across tasks at all, which is what the entry points' own
+  docs promise and what an observer can count, so
+  `a_range_above_the_cutoff_is_partitioned_into_child_tasks` and
+  `the_serial_short_circuits_spawn_nothing` read the `TaskType::Async` entries
+  a run produces, which are none on the serial path and not none on the
+  parallel one. The forty-fifth is the only survivor of the whole run that is
+  a correctness break, and it and the pivot are the two shapes worth
+  recording:
+
+  - **A value the module promises and no case read: which element the pivot
+    is.** `choose_pivot`'s twelve survivors move the positions it samples
+    (`n / 8` as `n % 8`, `mid - eighth` as `mid + eighth`, `n - 1 - quarter`
+    as `n + 1 - quarter`) or which of its two branches is taken
+    (`n > NINTHER_THRESHOLD` as `==`, `<` or `>=`). None of them can make the
+    sort *wrong* -- any index of the range is a legal pivot, which is why the
+    `-> 0` and `-> 1` mutants of the whole function are caught by a panic
+    rather than by a wrong answer: a pivot that is the range's maximum sends
+    `partition_right`'s first scan off the end, and
+    `sort_matches_std_on_the_patterns_the_partition_defeats` is where it
+    happens. The case that existed asked only that the index be in bounds,
+    which every one of the twelve leaves it. What the port does promise is
+    the pivot itself, upstream's median-of-three below the threshold and
+    Tukey's ninther above it, and that is what keeps the partition balanced;
+    so the disposition is a test, and the kill is an equality against the
+    median of the same nine positions
+    computed by sorting each triple with `std` --
+    `choose_pivot_picks_the_median_of_its_sample_on_both_sides_of_the_threshold`,
+    over a permutation of `0..n` at six lengths either side of the threshold.
+    `break_patterns`' twenty-seven are the same shape one function along: its
+    case asserted that the pivot does not move, that no element crosses it,
+    that the result is a permutation and that a long-enough side really was
+    shuffled, all four of which hold of a shuffle that swaps the wrong pair on
+    the correct side of the pivot.
+    `break_patterns_performs_exactly_upstreams_swaps` asserts the permutation
+    itself against upstream's twelve `iter_swap` calls
+    written out as index pairs, over one range whose sides are both just past
+    `NINTHER_THRESHOLD` and one whose sides are both exactly on it.
+
+  - **A correctness break whose kill is a draw.** `already_partitioned &&
+    partial_insertion_sort(left) && partial_insertion_sort(right)`'s second
+    `&&` read as `||` is `(already && left) || right`, which reports the range
+    finished as soon as the *left* half comes back sorted and leaves the right
+    half as the partition left it. The suite that owns this file cannot see
+    that: the one input it has which reaches the arm at all is the already
+    sorted range, whose right half is sorted whatever the arm does, and the
+    arm is reached once, at the top of that one case. The **whole** suite does
+    kill it -- it is the one verdict the unfiltered re-measurement moved from
+    missed to caught -- but through a *drawn* case of
+    `tests/properties.rs`'s `sort_by_matches_std_sort_by_on_pattern_inputs`,
+    whose few-distinct pattern at some of the lengths in `0..=600` lands on
+    the shape. A kill that depends on a draw is the same thing as #434's kill
+    that depended on which worker the pool picked, so what the disposition
+    adds is the pin rather than the kill:
+    `a_partitioned_range_whose_right_half_is_unsorted_still_sorts` is a sorted
+    50 000-element range with twelve adjacent transpositions in its upper
+    quarter, already partitioned around its pivot, whose left half sorts
+    inside the eight-shift budget and whose right half does not. The first
+    `&&` of the same expression is caught by the owning suite, which is the
+    control.
+
 - **Four API-shape questions the friction log left open are all "keep", and
   the reasons are here rather than in code** (issue #260).
 
