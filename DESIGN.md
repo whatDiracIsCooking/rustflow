@@ -3587,6 +3587,96 @@ the next pass does not answer them a fourth way (issues #129, #130, #133,
     `&&` of the same expression is caught by the owning suite, which is the
     control.
 
+  **#478's run over `src/pipeline/` adds no entry to that list, and the
+  absence is the finding.** `src/pipeline/{scheduler,data_pipeline,pipe}.rs`
+  generate **102** mutants -- none in `pipeline/mod.rs`, which is
+  re-exports -- of which 69 are caught, 25 are unviable and 8 time out, and
+  **none is missed**. It is the first run in this series with no survivor to
+  dispose of, so nothing here is owed a pattern and none is filed; a reader
+  looking for a pipeline line in `.cargo/mutants.toml` and not finding one
+  should read that as measured rather than as unmeasured.
+
+  **Why zero, where this file's own scoping expected the opposite.** #478 was
+  written on the reading that a stateful token-and-line scheduler is where a
+  weak assertion hides, because a test that drives a pipeline to completion
+  and checks only the final output cannot tell a correct schedule from one
+  that happened to produce the same tokens. That is true of such a test and
+  false of this suite: every pipe body in five of the six pipeline suites
+  asserts `pf.token() % num_lines == pf.line()` on every token it runs, which
+  is the token-to-line schedule itself rather than the output the schedule
+  produced, and a serial pipe's body additionally reads its predecessor's own
+  slot or buffer cell against the running token count. The sixth,
+  `tests/scalable_pipelines.rs`, says the same thing in the spelling upstream
+  uses for that file -- every pipe asserts its line's running total is exactly
+  `token * num_pipes + pipe` -- which is the schedule read off both indices at
+  once. `run_line` is one loop with twenty-odd mutable points in it, and each
+  of them moves a token to a line or a pipe the next body refuses.
+
+  **What the eight timeouts are, and why none of them is doubt.** Each was
+  re-run alone, unfiltered over the whole suite, at `--timeout 300` --
+  fifteen times that baseline's own 20 s test phase -- and every one still
+  hangs, which is what "a timeout is re-run alone before it is believed" is
+  for and is the one verdict in this run that could have moved. Their shapes
+  are two. Four stop the token stream from ever ending, by making
+  `Pipeflow::token` a constant, `Pipeflow::stop` a no-op or `Pipe::invoke` a
+  no-op, so the first pipe's own `if pf.token() == N { pf.stop() }` never
+  fires and the token counter climbs for ever. The other four break
+  `run_line`'s dependency arithmetic in the direction that *loses* a line
+  rather than the direction that double-runs one -- the `current_pipe == 0`
+  test read as `!=`, the serial downward guard's `&&` read as `||`, and each
+  `fetch_sub(1) == 1` read as `!= 1` -- and a line nobody then schedules is a
+  module task that never finishes. A hang is detection here in the sense
+  #433 records for a mutated topology, and two of the logs name which suite
+  does the detecting: the `&&` mutant passes all 435 of the library's own
+  unit tests in 0.22 s and then hangs in `tests/data_pipelines.rs`, while
+  `Pipeflow::token`'s two hang inside `scheduler.rs`'s own `#[cfg(test)]`
+  cases.
+
+  **The twenty-five unviable are one fact about seven types with no
+  `Default`**: `Task`, `State`, `PipeType`, `DataPipe`, `DataPipelineBuilder`,
+  `DataPipeline` and `MutexGuard`. Eighteen of them are in
+  `data_pipeline.rs`, whose whole surface is four constructors and a typed
+  builder, which is the shape #434 records for `runtime_async.rs` and
+  `task_group.rs` and for the same reason.
+
+  **Taking the same measurement twice is what shows CAUGHT and TIMEOUT to be
+  one verdict rather than two, when a sibling case hangs.** The second run of
+  the identical configuration reproduces the first mutant for mutant and
+  verdict for verdict with one exception, `PipeType::join_counter -> 1`, which
+  the first reports caught and the second a timeout -- and the two logs differ
+  in nothing that concerns the mutant. Both name the same two failures,
+  `pipe_type_discriminants_are_upstreams_join_counter_values` and
+  `reset_lines_changes_both_the_line_count_and_the_chain`; the first run's
+  binary then reaches `FAILED. 433 passed; 2 failed` in 0.23 s, while the
+  second's third pipeline case is still running when the timeout lands, and
+  libtest's default harness runs its cases on parallel threads and will not
+  print a `test result` line while one of them is stuck. So the assertion that
+  kills the mutant is in the log either way, and which of the two words
+  `cargo mutants` writes depends on a race between an exit and a hang in the
+  same process. Nothing about that is particular to this file: it is why the
+  list to read is `outcomes.json`'s `missed`, with a timeout's own log read
+  before it is called either.
+
+  **The one thing this run found is about the method, and it widens the rule
+  above from "while" to "after": the gate must not be run in a
+  `CARGO_TARGET_DIR` a `cargo mutants` run has written to.** The rule as
+  #433 and #457 state it is about *concurrency* -- one job, one process, one
+  directory -- and the hazard outlives the run. `cargo mutants` builds a
+  *copy* of the tree, under `/tmp`, while `CARGO_TARGET_DIR` stays the one
+  the environment sets, so what a finished run leaves in that directory is
+  the **last mutant's** rlib and test binaries at the paths an unmutated
+  build uses. Measured here rather than reasoned about: `cargo test
+  --all-features` in that directory, at this branch's own tip with no mutant
+  anywhere in `git status`, reported `Finished in 0.06s` -- no rustc
+  invocation at all -- ran the lib test binary whose mtime was the
+  `fetch_sub(1) == 1`-as-`!=` mutant's build phase eleven minutes earlier,
+  and hung in `pipeline::data_pipeline`'s own cases exactly as that mutant
+  does. The same command at the same commit in a directory emptied first
+  compiles 73 crates and passes all 54 test targets. So a green gate taken
+  after a mutation run in the same directory is not evidence about the tree,
+  and neither is a red one: delete the directory between the two, which is
+  what this PR's own gate run did.
+
 - **Four API-shape questions the friction log left open are all "keep", and
   the reasons are here rather than in code** (issue #260).
 
