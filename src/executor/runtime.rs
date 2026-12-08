@@ -487,7 +487,9 @@ impl Runtime<'_> {
     /// [`Runtime::try_corun`] with the failure raised instead of returned,
     /// which is the shape that composes: the failure propagates out of the
     /// body, where the executor catches it as this task's own. The stack bound
-    /// it states holds here too.
+    /// it states holds here too, and so does the hazard
+    /// [`Executor::corun`](crate::Executor::corun) states under "Locks held
+    /// across a corun": do not hold a blocking lock across this call.
     ///
     /// # Panics
     ///

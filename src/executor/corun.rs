@@ -280,6 +280,19 @@ impl Executor {
     /// assert!(executor.corun(&inner).is_err());
     /// ```
     ///
+    /// # Locks held across a corun
+    ///
+    /// A corunning worker runs *any* ready job on its own stack until its
+    /// predicate holds, not only the ones it waits for. A body that holds a
+    /// blocking lock across this call, or across [`Executor::corun_until`],
+    /// [`Runtime::corun`](crate::Runtime::corun),
+    /// [`TaskGroup::corun`](crate::TaskGroup::corun),
+    /// [`Runtime::scope`](crate::Runtime::scope) or [`Executor::scope`], can
+    /// therefore run a job that takes the same lock on the same thread, and
+    /// never return: rare, and dependent on which job it is handed. Upstream
+    /// warns only that "Blocking a worker can cause deadlock". Release the
+    /// lock before the wait.
+    ///
     /// # Panics
     ///
     /// Panics with the payload of the first task of `taskflow` to panic,

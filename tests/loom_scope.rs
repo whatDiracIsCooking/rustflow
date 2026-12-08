@@ -2,7 +2,11 @@
 //! states: **`Runtime::scope` does not return until every child it spawned
 //! has been joined -- run to completion, panicked, or dropped unstarted --
 //! on every path out of it.** Issue #164 is where `Scope` got this model,
-//! alongside the `unsafe` erasure the rule is what makes sound.
+//! alongside the `unsafe` erasure the rule is what makes sound. Issue #474
+//! added `Executor::scope`, the same rule over a task group's anchor, and
+//! [`a_panic_cancelling_its_sibling`] at the bottom is that route's one
+//! difference: a child's panic cancels its group, so whether a sibling runs
+//! or is dropped is a race rather than a path fixed in advance.
 //!
 //! **This file is not part of the gate**, for `tests/loom_notifier.rs`'s
 //! reason: loom needs a `cfg(loom)` build of the whole graph, which only
@@ -410,4 +414,79 @@ fn mutation_one_of_two_children_counted_before_its_drop_is_found() {
 #[should_panic(expected = "a child used its borrow after the frame that owned it took it back")]
 fn mutation_a_join_satisfied_by_the_first_of_two_counts_is_found() {
     bounded_model(|| two_children(Outcome::Cancelled, Outcome::Cancelled, Join::SomeChild));
+}
+
+// --- `Executor::scope`'s route: the join on a task group's anchor, where a
+// --- child's panic is what cancels its sibling (issue #474) ----------------
+
+/// Two children under an executor-route scope, the first of which panics: on
+/// that route a panic lands on the group's anchor and cancels the group, so
+/// the sibling *races* the cancellation -- it runs its body if it is picked
+/// up before the bit is set, and takes the early-out otherwise, which is the
+/// difference from [`two_children`], whose paths are fixed in advance. The
+/// counter is the anchor's outstanding count, which `TaskGroup::try_corun`
+/// waits to see at zero. `skipped` is the path the sibling takes when it does
+/// see the cancellation: [`Outcome::Cancelled`] ships, and
+/// [`Outcome::CancelledCountedFirst`] is #416's order again, which loom has
+/// to find on the one interleaving where the bit is seen.
+fn a_panic_cancelling_its_sibling(skipped: Outcome) {
+    let borrow = Arc::new(Borrow::new());
+    let outstanding = Arc::new(AtomicUsize::new(2));
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    let panicking = {
+        let borrow = Arc::clone(&borrow);
+        let outstanding = Arc::clone(&outstanding);
+        let cancelled = Arc::clone(&cancelled);
+        thread::spawn(move || {
+            run_child(Outcome::Panics, &borrow, || {
+                // `Job::record_panic` marks the anchor before the job's
+                // teardown counts it off.
+                cancelled.store(true, Ordering::Release);
+                outstanding.fetch_sub(1, Ordering::Release);
+            });
+        })
+    };
+    let sibling = {
+        let borrow = Arc::clone(&borrow);
+        let outstanding = Arc::clone(&outstanding);
+        let cancelled = Arc::clone(&cancelled);
+        thread::spawn(move || {
+            let outcome = if cancelled.load(Ordering::Acquire) {
+                skipped
+            } else {
+                Outcome::Completes
+            };
+            run_child(outcome, &borrow, || {
+                outstanding.fetch_sub(1, Ordering::Release);
+            });
+        })
+    };
+
+    while outstanding.load(Ordering::Acquire) > 0 {
+        thread::yield_now();
+    }
+
+    // `Executor::scope` has returned.
+    borrow.reclaim();
+
+    panicking.join().unwrap();
+    sibling.join().unwrap();
+}
+
+/// The executor route's join, with the sibling either run or dropped
+/// depending on when it sees the cancellation its twin's panic set: neither
+/// path lets it see its borrow reclaimed.
+#[test]
+fn a_sibling_cancelled_by_a_panic_on_the_executor_route_is_joined_first() {
+    bounded_model(|| a_panic_cancelling_its_sibling(Outcome::Cancelled));
+}
+
+/// Mutation, #416's order on the executor route's sibling: the cancellation
+/// is a race here rather than a fixed path, and loom has to find the
+/// interleaving where the sibling sees it *and* counts off before its drop.
+#[test]
+#[should_panic(expected = "a child used its borrow after the frame that owned it took it back")]
+fn mutation_a_sibling_cancelled_by_a_panic_counted_before_its_drop_is_found() {
+    bounded_model(|| a_panic_cancelling_its_sibling(Outcome::CancelledCountedFirst));
 }
