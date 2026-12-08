@@ -3850,6 +3850,115 @@ the next pass does not answer them a fourth way (issues #129, #130, #133,
   reader who looks for an `index_range.rs` line in `.cargo/mutants.toml` and
   finds none should read that as measured rather than as unmeasured.
 
+  **#480's run over `algorithm/mod.rs` and the thin partitioner wrappers adds
+  no entry to that list, and every one of its survivors is one shape.**
+  `src/algorithm/mod.rs`, `reduce.rs`, `transform.rs`, `fill.rs`,
+  `generate.rs`, `for_each.rs` and `module.rs` -- the remainder of
+  `src/algorithm/`, which with #477, #479 and #274's `partitioner.rs` closes
+  the family -- generate **105** mutants, of which 60 are caught, **9 are
+  missed**, 1 times out and 35 are unviable, over the nine targets that own
+  the seven files. The unfiltered re-measurement of all ten non-caught
+  mutants over the whole suite at `--timeout 300` moves two verdicts and
+  leaves the timeout where it was. All ten are owed a disposition: **nine get
+  one of the twenty-seven cases this run's own PR adds, in the suite that owns
+  the file, and none is a mutant no test should kill.** It is the first run in
+  this series with survivors and no pattern, so `.cargo/mutants.toml` is
+  unchanged by it, and a reader who looks for one of these seven files there
+  should read the absence the way #478's is read: measured, and owed nothing.
+
+  **`mod.rs` itself came back clean**, which is what this run was scoped on:
+  the family's shared surface is driven by six suites at once, so every mutant
+  of `SlicePartitioner::drive`, `drive_per_worker`, `drive_shared`,
+  `drain_queue`, `partition_dynamic` and `carve_round_robin` that compiles is
+  caught -- 22 of its 58, with 35 unviable and the one timeout below.
+
+  **The 35 unviable are one fact about `Task`, and it is #479's `IndexInt`
+  finding in a second place.** `Task` is `pub struct Task(u32)`, an index into
+  the graph that produced it, and it deliberately has no `Default` -- a
+  defaulted one would be a handle to node zero of an unrelated arena. So
+  `-> Default::default()` does not compile for any of the 26 `AlgorithmBuilder`
+  wrapper methods that return a `Task`, nor for either tuple replacement
+  `merge` and `merge_by` get, which is 30 of the 35: the whole of that trait's
+  30-method surface is answered by a missing trait impl rather than by a case.
+  The other five are `SliceSource::read_slice`'s three impls, whose
+  `Self::Guard<'_>` is a `MutexGuard` or a `&[T]`, and the
+  `vec![Vec::leak(vec![Default::default()])]` replacement of
+  `partition_dynamic` and `carve_round_robin`, whose `T` is bounded by `Send`
+  alone.
+
+  **Eight of the nine survivors are one expression in five places: the serial
+  short-circuit this half of the family opens with.** `if w_total <= 1 || n <=
+  part.chunk_size()` is read with `&&` in `Runtime::fill`,
+  `Runtime::for_each`, `Runtime::generate`, `Runtime::transform`,
+  `Runtime::transform2` and `reduce`'s `fold_and_merge`, and `transform2`'s
+  own two `<=` are read as `>` beside it. Every one leaves the output correct
+  and changes only whether the body ran under `Partitioner::call` right here
+  or under a `Runtime::scope` of one chunk task per worker -- which is #479's
+  "how the work is divided is observable here" class rather than an
+  equivalent mutant, and promised in as many words: `Runtime::for_each`'s own
+  docs say `W <= 1` or a covering chunk size runs `f` over every element
+  "right here, under `part`'s closure wrapper, with no `Runtime::scope` at
+  all", `reduce`'s module docs say the same for the whole range "as a single
+  chunk", and `tests/properties.rs` already encodes the condition as its own
+  `folds_as_one_chunk`.
+
+  **This group's control arrives by itself, and it names the gap.** The other
+  eight mutants of those same five comparisons -- `<=` read as `>` on either
+  side, which makes the short-circuit always or never taken -- are all caught,
+  by the `closure_wrapper_*` cases' wrapper count in `fill`, `for_each`,
+  `generate`, `transform` and `reduce`. `transform2` is the one entry point in
+  the family with no closure-wrapper case of its own, upstream's
+  `ClosureWrapper.transform.*` pair driving the one-input overload only, and
+  it is exactly the one whose two `<=` mutants survive beside its `||`. So the
+  disposition is a test on both sides of each count: the port's own
+  `closure_wrapper_transform2_static` for the parallel side, and one case per
+  entry point reading the wrapper count on the *covering chunk size* side,
+  which no case in the family read before. The dynamic family is what makes
+  that side countable -- `drive_shared` hands all `W` workers the shared pool
+  and wraps each of them, where the short-circuit wraps the whole range once,
+  with the same output either way, which is why a static-family count could
+  not tell them apart.
+
+  **The ninth is the fifth partitioner family again, one file along from where
+  #479 found it.** `SplittingPartitioner::drive_fold` can be replaced by `()`
+  with all forty of `tests/reduce.rs`'s cases passing: that suite sweeps
+  upstream's four families and not this port's own fifth, exactly as
+  `tests/find.rs` did for `drive_find` and `drive_reduce`. The disposition is
+  the same one: the five sweeps it already has, once more under
+  `SplittingPartitioner`.
+
+  **Two of the nine are killed by the whole suite, and both kills are a
+  draw's.** `fold_and_merge`'s `||` and `drive_fold -> ()` fail
+  `tests/properties.rs`'s `reduce_combines_init_and_every_element_once` and
+  its `transform_reduce` sibling -- a proptest that *draws* the `(len, chunk,
+  workers, family)` the kill depends on, and whose concatenating `bop` is what
+  makes a fold's order observable at all. That is #477's and #479's
+  disposition for the same shape: the kill exists, the pin does not, so the
+  named cases are owed anyway.
+
+  **The one timeout is detection, and the suite that detects it is nameable.**
+  `mod.rs:1237:46`, the splitting family's `if chunk_size == 0 { rest.len() }
+  else { chunk_size.min(rest.len()) }` read with `!=`, takes `0.min(..)` for
+  the default chunk size of zero, so `rest` never shrinks. Re-run alone and
+  unfiltered at `--timeout 300`, fifteen times that baseline's own 20 s test
+  phase, it still hangs, and the log names where: all 435 library unit tests
+  and the whole of `tests/for_each.rs` pass except
+  `parallel_for_splitting_2_threads` and `..._4_threads`, which are still
+  running when the deadline lands.
+
+  **And the method finding of #478 reproduced itself here in the opposite
+  direction, which is worth a line because it is what makes the rule
+  symmetric.** Two of this run's own new cases *failed* on first run --
+  `closure_wrapper_transform2_static` counting one wrapper call where it
+  wanted two, and its covering-chunk sibling counting four where it wanted
+  one -- in a `CARGO_TARGET_DIR` the re-measurement had just written to,
+  whose leftover `librustflow` rlib was the last mutant's:
+  `transform.rs:183:30`, `<=` read as `>`, which inverts both counts exactly
+  as observed. #478 measured that hazard as a false *green*; this is the same
+  hazard as a false *red*, and the two new cases failing against that mutant
+  and passing in an emptied directory is incidentally the clearest evidence
+  that they kill it.
+
 - **Four API-shape questions the friction log left open are all "keep", and
   the reasons are here rather than in code** (issue #260).
 

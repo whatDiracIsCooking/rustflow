@@ -1,7 +1,7 @@
 //! Translated from `unittests/test_transform.cpp` (Taskflow v4.1.0):
 //! `ParallelTransform.*`, `ParallelTransform2.*` and `ClosureWrapper.transform.*`.
 //!
-//! Three differences from upstream's file:
+//! Four differences from upstream's file:
 //!
 //! - **One element type, one container.** Upstream's `parallel_transform<T,
 //!   P>`/`parallel_transform2<T, P>` run over both `std::vector<int>` and
@@ -27,6 +27,13 @@
 //!   dependent-async forms anyway, since that is the submission the
 //!   `AlgorithmBuilder` wrapper cannot reach -- `tests/fill.rs`'s own docs
 //!   say why.
+//! - **A closure-wrapper case for the two-input overload.** Upstream's
+//!   `ClosureWrapper.transform.*` pair drives the one-input `transform`
+//!   only, which left `transform2`'s own share of the family's
+//!   `W <= 1 || N <= part.chunk_size()` short-circuit unread by any case
+//!   here; [`closure_wrapper_transform2_static`] is its counterpart, and the
+//!   two cases after it are the other side of that short-circuit for both
+//!   overloads.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -343,6 +350,124 @@ fn closure_wrapper_transform_dynamic() {
             "tc={tc}: the dynamic family is not obliged to use every worker"
         );
     }
+}
+
+/// This port's own, and over the one entry point in the family that had no
+/// closure-wrapper case at all: `ClosureWrapper.transform.Static` for the
+/// two-input overload, which `unittests/test_transform.cpp` has no
+/// counterpart of. With a chunk size of `1` every worker gets exactly one
+/// chunk, so the wrapper runs exactly `tc` times (#480).
+#[test]
+fn closure_wrapper_transform2_static() {
+    for tc in 1..16usize {
+        let wrapper_called = Arc::new(AtomicUsize::new(0));
+        let mut taskflow = Taskflow::new();
+
+        let wrapper_called_body = Arc::clone(&wrapper_called);
+        taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+            let a = vec![0i32; UPPER];
+            let b = vec![0i32; UPPER];
+            let mut out = vec![0i32; UPPER];
+            let wrapper_called = Arc::clone(&wrapper_called_body);
+            let wrapper = move |task: &mut dyn FnMut()| {
+                wrapper_called.fetch_add(1, Ordering::Relaxed);
+                CONTEXT.set(i32::try_from(tc).expect("tc fits in an i32"));
+                task();
+                CONTEXT.set(0);
+            };
+            runtime.transform2(
+                &a,
+                &b,
+                &mut out,
+                |_: &i32, _: &i32| CONTEXT.get(),
+                StaticPartitioner::with_closure_wrapper(1, wrapper),
+            );
+            assert!(out.iter().all(|&v| v == i32::try_from(tc).unwrap()));
+        });
+
+        Executor::new(tc)
+            .run(&taskflow)
+            .wait()
+            .expect("no task panicked");
+
+        assert_eq!(wrapper_called.load(Ordering::Relaxed), tc, "tc={tc}");
+    }
+}
+
+/// How long an input the two cases below hand their overload, and the chunk
+/// size they configure with it: equal, so that `N <= part.chunk_size()`
+/// holds and the short-circuit is the path under test.
+const COVERED: usize = 64;
+
+/// A boxed counting wrapper, so that a case can hand
+/// [`one_wrapper_call_for_a_covering_chunk_size`] a closure naming the
+/// partitioner type it is given: `tests/common/slice_graphs.rs`'s own
+/// `CountingWrapper` for the same reason.
+type CountingWrapper = Box<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
+
+/// Runs `body` on four workers under a counting closure wrapper and a chunk
+/// size of [`COVERED`], and asserts that wrapper ran exactly once: the
+/// short-circuit's own side of the two counts above, where the dynamic
+/// family hands all four workers the shared pool and wraps each of them.
+fn one_wrapper_call_for_a_covering_chunk_size(
+    body: impl Fn(&mut Runtime<'_>, DynamicPartitioner<CountingWrapper>) + Send + 'static,
+) {
+    let wrapper_called = Arc::new(AtomicUsize::new(0));
+    let mut taskflow = Taskflow::new();
+
+    let called = Arc::clone(&wrapper_called);
+    taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+        let called = Arc::clone(&called);
+        let wrapper: CountingWrapper = Box::new(move |task: &mut dyn FnMut()| {
+            called.fetch_add(1, Ordering::Relaxed);
+            task();
+        });
+        body(
+            runtime,
+            DynamicPartitioner::with_closure_wrapper(COVERED, wrapper),
+        );
+    });
+
+    Executor::new(4)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+
+    assert_eq!(wrapper_called.load(Ordering::Relaxed), 1);
+}
+
+/// A chunk size that covers the whole slice runs `transform` right here,
+/// under one call of `part`'s closure wrapper rather than one per worker,
+/// with the same output either way (#480).
+#[test]
+fn a_covering_chunk_size_runs_transform_under_one_wrapper_call() {
+    one_wrapper_call_for_a_covering_chunk_size(|runtime, part| {
+        let input: Vec<i64> = (0..i64::try_from(COVERED).expect("64 fits in an i64")).collect();
+        let mut out = vec![0i64; COVERED];
+        runtime.transform(&input, &mut out, |x: &i64| x + 10, part);
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(i, &v)| v == i64::try_from(i).expect("an index of 64") + 10)
+        );
+    });
+}
+
+/// The same for `transform2`, which is where it matters: that overload's own
+/// mutants of the comparison are the ones no case of this suite read (#480).
+#[test]
+fn a_covering_chunk_size_runs_transform2_under_one_wrapper_call() {
+    one_wrapper_call_for_a_covering_chunk_size(|runtime, part| {
+        let a: Vec<i64> = (0..i64::try_from(COVERED).expect("64 fits in an i64")).collect();
+        let b = vec![10i64; COVERED];
+        let mut out = vec![0i64; COVERED];
+        runtime.transform2(&a, &b, &mut out, |x: &i64, y: &i64| x + y, part);
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(i, &v)| v == i64::try_from(i).expect("an index of 64") + 10)
+        );
+    });
 }
 
 // ----------------------------------------------------------------------------
