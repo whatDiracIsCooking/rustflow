@@ -31,12 +31,12 @@
 //! `for_each_by_index`, but swept over the same partitioner family and
 //! worker-count matrix as [`range_based_for_each_index`] above it.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rustflow::Executor;
 use rustflow::algorithm::AlgorithmBuilder;
-use rustflow::algorithm::for_each_index::IndexDispatch;
+use rustflow::algorithm::for_each_index::{ChunkTask, IndexDispatch};
 use rustflow::algorithm::index_range::{IndexRange, IndexRanges, distance};
 use rustflow::algorithm::partitioner::{
     DefaultClosureWrapper, DefaultPartitioner, DynamicPartitioner, GuidedPartitioner,
@@ -601,4 +601,442 @@ worker_matrix! {
         range_based_for_each_index_nd_random_3_workers(3),
         range_based_for_each_index_nd_random_4_workers(4),
     }
+}
+
+// ----------------------------------------------------------------------------
+// This port's own: what the `Runtime` methods walk, how many chunk tasks an
+// entry point dispatches, and the handout `IndexDispatch::dispatch` makes
+// ----------------------------------------------------------------------------
+
+/// The first index of every walk below, and its step: a negative `begin` and
+/// a step of three, so an index computed as `begin * step * position` or
+/// `begin + step + position` is a different index rather than the same one.
+const WALK_BEGIN: i32 = -150;
+/// See [`WALK_BEGIN`].
+const WALK_STEP: i32 = 3;
+/// How many indices [`walk_range`] covers.
+const WALK_COUNT: i32 = 97;
+
+/// The range every case under this banner walks.
+fn walk_range() -> IndexRange<i32> {
+    IndexRange::new(WALK_BEGIN, WALK_BEGIN + WALK_STEP * WALK_COUNT, WALK_STEP)
+}
+
+/// Runs [`Runtime::for_each_index`] over [`walk_range`] on `workers` workers
+/// under a static partitioner of chunk size `chunk`, and asserts it visited
+/// every index of that range exactly once and nothing else.
+///
+/// The body borrows the counters out of the calling runtime body's own frame,
+/// which is what this method exists for; the case next to this one in
+/// `src/algorithm/for_each_index.rs`'s own test module asserts that the
+/// borrow *compiles*, which is a different claim and is why every mutant of
+/// this method's own arithmetic survived the first run of #479.
+fn runtime_for_each_index_walk(workers: usize, chunk: usize) {
+    let range = walk_range();
+    let count = usize::try_from(WALK_COUNT).expect("WALK_COUNT is positive");
+
+    let mut taskflow = Taskflow::new();
+    taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+        let visits: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+        let strangers = AtomicUsize::new(0);
+
+        runtime.for_each_index(
+            range.begin(),
+            range.end(),
+            range.step_size(),
+            |i: i32| {
+                let offset = i - WALK_BEGIN;
+                let slot = usize::try_from(offset / WALK_STEP).ok();
+                match slot.filter(|_| offset % WALK_STEP == 0) {
+                    Some(slot) if slot < count => {
+                        visits[slot].fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        strangers.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            },
+            StaticPartitioner::<DefaultClosureWrapper>::new(chunk),
+        );
+
+        assert_eq!(
+            strangers.load(Ordering::Relaxed),
+            0,
+            "an index outside the range was visited, {workers} worker(s), chunk {chunk}"
+        );
+        for (slot, visited) in visits.iter().enumerate() {
+            assert_eq!(
+                visited.load(Ordering::Relaxed),
+                1,
+                "index {slot} of the walk, {workers} worker(s), chunk {chunk}"
+            );
+        }
+    });
+
+    Executor::new(workers)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+}
+
+/// [`Runtime::for_each_index`] walks exactly the indices the sequential walk
+/// from `begin` does, each once, down both of its paths: the serial one its
+/// two short-circuits take (one worker, and a chunk size the whole range
+/// fits in) and the dispatched one (#479).
+#[test]
+fn runtime_for_each_index_visits_every_index_exactly_once() {
+    runtime_for_each_index_walk(1, 0);
+    runtime_for_each_index_walk(4, 1000);
+    runtime_for_each_index_walk(4, 0);
+}
+
+/// The `(begin, end, step_size)` of every sub-range
+/// [`Runtime::for_each_by_index`] hands `f`, in the order a static
+/// partitioner's own chunks are handed out, read off the calling body's own
+/// frame.
+fn runtime_for_each_by_index_chunks(workers: usize, chunk: usize) -> Vec<(i32, i32, i32)> {
+    let range = walk_range();
+    let published = Arc::new(Mutex::new(Vec::new()));
+    let collected = Arc::clone(&published);
+
+    let mut taskflow = Taskflow::new();
+    taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+        let seen: Mutex<Vec<(i32, i32, i32)>> = Mutex::new(Vec::new());
+        runtime.for_each_by_index(
+            range,
+            |piece: IndexRange<i32>| {
+                seen.lock().expect("uncontended").push((
+                    piece.begin(),
+                    piece.end(),
+                    piece.step_size(),
+                ));
+            },
+            StaticPartitioner::<DefaultClosureWrapper>::new(chunk),
+        );
+        let mut seen = seen.into_inner().expect("uncontended");
+        seen.sort_unstable();
+        *collected.lock().expect("uncontended") = seen;
+    });
+
+    Executor::new(workers)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+
+    published.lock().expect("uncontended").clone()
+}
+
+/// [`Runtime::for_each_by_index`] hands `f` sub-ranges that tile its own
+/// range: one per worker down the dispatched path, each carrying the range's
+/// own step, and the whole range in a single call down either of the two
+/// serial short-circuits -- which is the difference the first run of #479
+/// found nothing asserting (#479).
+#[test]
+fn runtime_for_each_by_index_hands_out_sub_ranges_that_tile_its_range() {
+    let range = walk_range();
+    let whole = vec![(range.begin(), range.end(), range.step_size())];
+    assert_eq!(runtime_for_each_by_index_chunks(1, 0), whole);
+    assert_eq!(runtime_for_each_by_index_chunks(4, 1000), whole);
+
+    // A static partitioner of chunk size zero gives worker `i` of four
+    // `n / 4` positions, the first `n % 4` of them one more, and a stride
+    // past the end of the range, so the four chunks are exactly the four
+    // contiguous blocks of that split -- in positions 0, 25, 49 and 73 of
+    // 97.
+    let piece = |from: i32, to: i32| {
+        (
+            WALK_BEGIN + WALK_STEP * from,
+            WALK_BEGIN + WALK_STEP * to,
+            WALK_STEP,
+        )
+    };
+    assert_eq!(
+        runtime_for_each_by_index_chunks(4, 0),
+        vec![piece(0, 25), piece(25, 49), piece(49, 73), piece(73, 97)]
+    );
+}
+
+/// One sub-range of a two-dimensional [`IndexRanges`], as its two dimensions'
+/// own `(begin, end, step_size)` tuples.
+type NdChunk = ((i32, i32, i32), (i32, i32, i32));
+
+/// Every dimension of every sub-range [`Runtime::for_each_by_index_nd`] hands
+/// `f`, sorted, read off the calling body's own frame.
+fn runtime_for_each_by_index_nd_chunks(workers: usize, chunk: usize) -> Vec<NdChunk> {
+    let range =
+        IndexRanges::from_ranges([IndexRange::new(0_i32, 9, 1), IndexRange::new(0_i32, 13, 1)]);
+    let published = Arc::new(Mutex::new(Vec::new()));
+    let collected = Arc::clone(&published);
+
+    let mut taskflow = Taskflow::new();
+    taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+        let seen: Mutex<Vec<NdChunk>> = Mutex::new(Vec::new());
+        runtime.for_each_by_index_nd(
+            range,
+            |piece: IndexRanges<i32, 2>| {
+                seen.lock()
+                    .expect("uncontended")
+                    .push((piece.dim(0), piece.dim(1)));
+            },
+            StaticPartitioner::<DefaultClosureWrapper>::new(chunk),
+        );
+        let mut seen = seen.into_inner().expect("uncontended");
+        seen.sort_unstable();
+        *collected.lock().expect("uncontended") = seen;
+    });
+
+    Executor::new(workers)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+
+    published.lock().expect("uncontended").clone()
+}
+
+/// [`Runtime::for_each_by_index_nd`] splits dimension 0 and copies every
+/// other dimension through: nine rows of thirteen columns come back as four
+/// row-blocks of the whole inner dimension, and a serial short-circuit hands
+/// the product back in one call. A chunk's row bounds are what the row size
+/// multiplies into a flattened position, so this is also what pins that
+/// multiplication and the `n / n_outer` it is taken from (#479).
+#[test]
+fn runtime_for_each_by_index_nd_splits_only_dimension_zero() {
+    let whole = vec![((0, 9, 1), (0, 13, 1))];
+    assert_eq!(runtime_for_each_by_index_nd_chunks(1, 0), whole);
+    assert_eq!(runtime_for_each_by_index_nd_chunks(4, 1000), whole);
+
+    assert_eq!(
+        runtime_for_each_by_index_nd_chunks(4, 0),
+        vec![
+            ((0, 3, 1), (0, 13, 1)),
+            ((3, 5, 1), (0, 13, 1)),
+            ((5, 7, 1), (0, 13, 1)),
+            ((7, 9, 1), (0, 13, 1)),
+        ]
+    );
+}
+
+/// Which of the two shapes a chunk-task count is read off: the task a factory
+/// queues into a graph, through its [`AlgorithmBuilder`] wrapper, or the
+/// [`Runtime`] method a runtime body calls directly. Each decides for itself
+/// how many workers to dispatch over, so each is counted separately.
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    /// `make_for_each_index_task` and its two siblings.
+    Factory,
+    /// `Runtime::for_each_index` and its two siblings.
+    RuntimeMethod,
+}
+
+/// Which of the three index-driven entry points is being counted.
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    /// `for_each_index`, over `[0, outer)` in steps of one.
+    Index,
+    /// `for_each_by_index`, over the same range.
+    ByIndex,
+    /// `for_each_by_index_nd`, over `outer` rows of [`ND_COLS`] columns.
+    ByIndexNd,
+}
+
+/// Columns in the inner dimension of every `ByIndexNd` count below.
+const ND_COLS: i32 = 2;
+
+/// How many chunk tasks `entry`'s `form` dispatches for `outer` indices
+/// (rows, for the N-D form) on `workers` workers under a dynamic partitioner
+/// of chunk size `chunk`.
+///
+/// One closure-wrapper invocation per chunk task, which is what
+/// [`IndexDispatch::dispatch`]'s own docs promise when they say `make_body`
+/// is called once per worker, and the dynamic family is the one that always
+/// builds a task per worker rather than stopping once the range is covered.
+fn chunk_tasks(entry: Entry, form: Form, workers: usize, outer: i32, chunk: usize) -> usize {
+    let calls = counter();
+    let counted = Arc::clone(&calls);
+    let part = DynamicPartitioner::with_closure_wrapper(chunk, move |body: &mut dyn FnMut()| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        body();
+    });
+    let range = IndexRange::new(0_i32, outer, 1);
+    let nd = IndexRanges::from_ranges([range, IndexRange::new(0_i32, ND_COLS, 1)]);
+
+    let mut taskflow = Taskflow::new();
+    match (entry, form) {
+        (Entry::Factory, Form::Index) => {
+            taskflow.for_each_index(0_i32, outer, 1, |_: i32| {}, part);
+        }
+        (Entry::Factory, Form::ByIndex) => {
+            taskflow.for_each_by_index(range, |_: IndexRange<i32>| {}, part);
+        }
+        (Entry::Factory, Form::ByIndexNd) => {
+            taskflow.for_each_by_index_nd(nd, |_: IndexRanges<i32, 2>| {}, part);
+        }
+        (Entry::RuntimeMethod, Form::Index) => {
+            taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+                runtime.for_each_index(0_i32, outer, 1, |_: i32| {}, part.clone());
+            });
+        }
+        (Entry::RuntimeMethod, Form::ByIndex) => {
+            taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+                runtime.for_each_by_index(range, |_: IndexRange<i32>| {}, part.clone());
+            });
+        }
+        (Entry::RuntimeMethod, Form::ByIndexNd) => {
+            taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+                runtime.for_each_by_index_nd(nd, |_: IndexRanges<i32, 2>| {}, part.clone());
+            });
+        }
+    }
+
+    Executor::new(workers)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+
+    count(&calls)
+}
+
+/// All six index-driven entry points dispatch one chunk task per worker, and
+/// never more of them than there are indices to walk: upstream's own
+/// `W = std::min(W, N)`, which is the clamp each of the six makes for itself
+/// (#479).
+#[test]
+fn every_entry_point_dispatches_one_chunk_task_per_worker_up_to_the_index_count() {
+    for entry in [Entry::Factory, Entry::RuntimeMethod] {
+        for form in [Form::Index, Form::ByIndex, Form::ByIndexNd] {
+            assert_eq!(
+                chunk_tasks(entry, form, 4, 60, 1),
+                4,
+                "{entry:?} {form:?}: sixty indices over four workers"
+            );
+            assert_eq!(
+                chunk_tasks(entry, form, 4, 3, 1),
+                3,
+                "{entry:?} {form:?}: three indices over four workers"
+            );
+        }
+    }
+}
+
+/// And each of the six runs a single chunk body, on the worker that called
+/// it, down either of the two serial short-circuits its docs promise: one
+/// worker, where there is nobody to dispatch to, and a chunk size the whole
+/// range fits inside (#479).
+#[test]
+fn every_entry_point_short_circuits_to_one_chunk_task() {
+    for entry in [Entry::Factory, Entry::RuntimeMethod] {
+        for form in [Form::Index, Form::ByIndex, Form::ByIndexNd] {
+            assert_eq!(
+                chunk_tasks(entry, form, 1, 60, 1),
+                1,
+                "{entry:?} {form:?}: one worker"
+            );
+            // The N-D form's own short-circuit is over the whole product,
+            // not the row count, so its chunk size has to cover both
+            // dimensions.
+            let covering = match form {
+                Form::Index | Form::ByIndex => 60,
+                Form::ByIndexNd => 60 * usize::try_from(ND_COLS).expect("ND_COLS is positive"),
+            };
+            assert_eq!(
+                chunk_tasks(entry, form, 4, 60, covering),
+                1,
+                "{entry:?} {form:?}: a chunk size the whole range fits in"
+            );
+        }
+    }
+}
+
+/// One chunk task as [`IndexDispatch::dispatch`] handed it out: whether it
+/// was to run inline on the calling worker rather than be spawned, and the
+/// `(part_b, part_e)` of every chunk its body then walked.
+type Handout = (bool, Vec<(usize, usize)>);
+
+/// Every task one `dispatch` call hands out, in the order it hands them out,
+/// each run where it is submitted rather than on a pool: this reads the
+/// decision `dispatch` makes, which is what the two ported families' own
+/// branch of it is, and runs no graph at all.
+fn record_dispatch<P>(part: &P, n: usize, w_total: usize) -> Vec<Handout>
+where
+    P: IndexDispatch,
+{
+    let bounds = Arc::new(Mutex::new(Vec::new()));
+    let mut handout: Vec<Handout> = Vec::new();
+    {
+        let recorded = Arc::clone(&bounds);
+        part.dispatch(
+            n,
+            w_total,
+            move || {
+                let recorded = Arc::clone(&recorded);
+                move |part_b: usize, part_e: usize| {
+                    recorded.lock().expect("uncontended").push((part_b, part_e));
+                }
+            },
+            &mut |task| {
+                let inline = matches!(&task, ChunkTask::Inline(_));
+                match task {
+                    ChunkTask::Inline(task) => task(),
+                    ChunkTask::Spawned(task) => task(),
+                    ChunkTask::SpawnedRuntime(_) => {
+                        panic!("the four ported families never ask for a runtime-bodied chunk")
+                    }
+                }
+                let chunks: Vec<(usize, usize)> =
+                    bounds.lock().expect("uncontended").drain(..).collect();
+                handout.push((inline, chunks));
+            },
+        );
+    }
+    handout
+}
+
+/// [`IndexDispatch::dispatch`] stops spawning at the task that exhausts the
+/// range and asks for that one to run inline on the calling worker, which is
+/// upstream's own
+/// `(++w == W || (curr_b += chunk_size) >= N) ? task() : rt.silent_async(task)`:
+/// a static partitioner's tasks carry the contiguous blocks of its own split,
+/// a dynamic one's all race the shared cursor, and either way it is the last
+/// task handed out that is the inline one. Nothing in the suite read either
+/// decision before #479, which is why four mutants of these two lines
+/// survived it (#479).
+#[test]
+fn dispatch_runs_the_last_chunk_task_inline_and_spawns_the_rest() {
+    // Chunk size five over ten indices: the second task already covers the
+    // range, so it is the inline one and no third task is built, four
+    // workers or not.
+    let part = StaticPartitioner::<DefaultClosureWrapper>::new(5);
+    assert_eq!(
+        record_dispatch(&part, 10, 4),
+        vec![(false, vec![(0, 5)]), (true, vec![(5, 10)])]
+    );
+
+    // Chunk size zero, which is "one contiguous block per worker": four
+    // tasks, of which the fourth is the inline one.
+    let part = StaticPartitioner::<DefaultClosureWrapper>::new(0);
+    assert_eq!(
+        record_dispatch(&part, 10, 4),
+        vec![
+            (false, vec![(0, 3)]),
+            (false, vec![(3, 6)]),
+            (false, vec![(6, 8)]),
+            (true, vec![(8, 10)]),
+        ]
+    );
+
+    // A dynamic partitioner builds one task per worker whatever the cursor
+    // does, and the fourth is again the inline one. Run one at a time the
+    // way this helper runs them, the first task drains the cursor and the
+    // other three draw nothing -- which is a task that exists and walks no
+    // chunk, and the reason this helper reports the two separately.
+    let part = DynamicPartitioner::<DefaultClosureWrapper>::new(4);
+    assert_eq!(
+        record_dispatch(&part, 8, 4),
+        vec![
+            (false, vec![(0, 4), (4, 8)]),
+            (false, Vec::new()),
+            (false, Vec::new()),
+            (true, Vec::new()),
+        ]
+    );
 }

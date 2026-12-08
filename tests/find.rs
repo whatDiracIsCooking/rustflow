@@ -38,8 +38,8 @@ use std::sync::{Arc, Mutex};
 use rustflow::Xorshift64;
 use rustflow::algorithm::find::{FindPartitioner, make_find_if_task};
 use rustflow::algorithm::partitioner::{
-    DefaultClosureWrapper, DynamicPartitioner, GuidedPartitioner, RandomPartitioner,
-    StaticPartitioner,
+    ClosureWrapper, DefaultClosureWrapper, DynamicPartitioner, GuidedPartitioner,
+    RandomPartitioner, SplittingPartitioner, StaticPartitioner,
 };
 use rustflow::prelude::*;
 use rustflow::{Executor, Runtime};
@@ -85,10 +85,24 @@ where
 
     for n in LENGTHS {
         for chunk_size in CHUNK_SIZES {
-            let input = random_input(n, 0xF1D0_0001 ^ u64::try_from(n).unwrap_or(0));
+            let input = random_input(n, 0xF1D0_001A ^ u64::try_from(n).unwrap_or(0));
             let expected_hit = input.iter().position(|&x| x == 5);
             let expected_miss = input.iter().position(|&x| x == 0);
             assert_eq!(expected_miss, None, "0 never appears in random_input");
+            // Upstream's `== 5` is a predicate meant to *match*, and with a
+            // deterministic stand-in for `rand()` it is one seed away from
+            // matching nothing at all -- in which case both of this case's
+            // predicates come back `None` and the whole sweep asserts only
+            // that nothing was found. #479's mutation run is what showed
+            // that had happened: `SplittingPartitioner`'s `drive_find`
+            // emptied out passed every cell of this case. The seed above is
+            // one that does produce a 5 wherever the range is wide enough
+            // for it (`span` is `2 * n`), and this is the assertion that
+            // keeps it that way.
+            assert!(
+                expected_hit.is_some() || n < 3,
+                "n={n}: upstream's `== 5` predicate has nothing to match"
+            );
 
             let mut taskflow = Taskflow::new();
             // `emplace_runtime` wants `FnMut`; this task runs exactly once
@@ -375,6 +389,16 @@ fn find_if_reports_the_earliest_match_dynamic() {
 fn find_if_reports_the_earliest_match_random() {
     find_if_reports_the_earliest_of_several_known_matches(
         RandomPartitioner::<DefaultClosureWrapper>::new,
+    );
+}
+
+/// The same, under [`SplittingPartitioner`]: the fifth family had none of
+/// the four cases its siblings have, which is what let its own `drive_find`
+/// be emptied out unnoticed (#479).
+#[test]
+fn find_if_reports_the_earliest_match_splitting() {
+    find_if_reports_the_earliest_of_several_known_matches(
+        SplittingPartitioner::<DefaultClosureWrapper>::new,
     );
 }
 
@@ -895,4 +919,165 @@ fn the_builder_min_and_max_element_report_opposite_ends() {
 
     assert_eq!(*smallest.lock().expect("uncontended"), Some(1));
     assert_eq!(*largest.lock().expect("uncontended"), Some(3));
+}
+
+// ----------------------------------------------------------------------------
+// This port's own fifth family, and the one chunk body a short-circuit runs
+// ----------------------------------------------------------------------------
+
+/// The `find_if` sweep under [`SplittingPartitioner`], the port's own fifth
+/// family: its two [`FindPartitioner`] drivers were the one pair this file
+/// never reached, so both could be replaced by `()` without a case here
+/// noticing (#479).
+fn find_if_splitting(workers: usize) {
+    find_if_case(workers, SplittingPartitioner::<DefaultClosureWrapper>::new);
+}
+
+/// The `find_if_not` sweep under [`SplittingPartitioner`], for
+/// [`find_if_splitting`]'s reason (#479).
+fn find_if_not_splitting(workers: usize) {
+    find_if_not_case(workers, SplittingPartitioner::<DefaultClosureWrapper>::new);
+}
+
+/// The `min_element`/`max_element` sweep under [`SplittingPartitioner`],
+/// which reaches `drive_reduce` rather than `drive_find` (#479).
+fn min_max_splitting(workers: usize) {
+    min_max_case(workers, SplittingPartitioner::<DefaultClosureWrapper>::new);
+}
+
+worker_matrix! {
+    find_if_splitting {
+        find_if_splitting_1thread(1),
+        find_if_splitting_2threads(2),
+        find_if_splitting_3threads(3),
+        find_if_splitting_4threads(4),
+        find_if_splitting_5threads(5),
+        find_if_splitting_6threads(6),
+        find_if_splitting_7threads(7),
+        find_if_splitting_8threads(8),
+    }
+}
+
+worker_matrix! {
+    find_if_not_splitting {
+        find_if_not_splitting_1thread(1),
+        find_if_not_splitting_2threads(2),
+        find_if_not_splitting_3threads(3),
+        find_if_not_splitting_4threads(4),
+        find_if_not_splitting_5threads(5),
+        find_if_not_splitting_6threads(6),
+        find_if_not_splitting_7threads(7),
+        find_if_not_splitting_8threads(8),
+    }
+}
+
+worker_matrix! {
+    min_max_splitting {
+        min_max_splitting_1thread(1),
+        min_max_splitting_2threads(2),
+        min_max_splitting_3threads(3),
+        min_max_splitting_4threads(4),
+        min_max_splitting_5threads(5),
+        min_max_splitting_6threads(6),
+        min_max_splitting_7threads(7),
+        min_max_splitting_8threads(8),
+    }
+}
+
+/// A closure wrapper that counts the chunk bodies it is handed: one per
+/// chunk task a driver builds, and so exactly one when an entry point takes
+/// the serial short-circuit its own docs promise.
+#[derive(Clone)]
+struct CountingWrapper {
+    /// Chunk bodies invoked so far.
+    calls: Arc<AtomicUsize>,
+}
+
+impl ClosureWrapper for CountingWrapper {
+    fn invoke<F: FnMut()>(&self, mut body: F) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        body();
+    }
+}
+
+/// A dynamic partitioner of chunk size `chunk` that counts its chunk bodies,
+/// beside the counter to read them off: the dynamic family is the one that
+/// builds a task per worker whatever the cursor does, so a count of one
+/// there means the parallel path was never entered at all.
+fn counting_partitioner(chunk: usize) -> (DynamicPartitioner<CountingWrapper>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let wrapper = CountingWrapper {
+        calls: Arc::clone(&calls),
+    };
+    (
+        DynamicPartitioner::with_closure_wrapper(chunk, wrapper),
+        calls,
+    )
+}
+
+/// All four entry points run a single chunk body, on the worker that called
+/// them, when `data.len() <= part.chunk_size()` -- the half of
+/// `W <= 1 || n <= part.chunk_size()` that four workers can still reach, and
+/// what `find_impl`'s and `reduce_impl`'s docs promise when they say the
+/// predicate runs "right here ... with no `Runtime::scope` at all".
+///
+/// The closure-wrapper cases above this one read the same counter and cannot
+/// see this: at chunk size 1 over a thousand elements every worker count
+/// takes the parallel path, so the mutant that `&&`s this condition --
+/// turning a short-circuit into four tasks that fold a fifty-element slice
+/// -- answers every one of them correctly (#479).
+#[test]
+fn the_serial_short_circuit_runs_exactly_one_chunk_body() {
+    const N: i64 = 50;
+    /// A chunk size the whole of `data` fits inside.
+    const CHUNK: usize = 99;
+
+    let data: Vec<i64> = (0..N).collect();
+    let (find_part, find_calls) = counting_partitioner(CHUNK);
+    let (find_not_part, find_not_calls) = counting_partitioner(CHUNK);
+    let (min_part, min_calls) = counting_partitioner(CHUNK);
+    let (max_part, max_calls) = counting_partitioner(CHUNK);
+
+    let mut taskflow = Taskflow::new();
+    taskflow.emplace_runtime(move |runtime: &mut Runtime<'_>| {
+        let mut found = None;
+        runtime.find_if(&data, &mut found, |&x| x == 7, find_part.clone());
+        assert_eq!(found, Some(7));
+
+        let mut rejected = None;
+        runtime.find_if_not(&data, &mut rejected, |&x| x == 0, find_not_part.clone());
+        assert_eq!(rejected, Some(1));
+
+        let mut smallest = None;
+        runtime.min_element(
+            &data,
+            &mut smallest,
+            |a: &i64, b: &i64| a < b,
+            min_part.clone(),
+        );
+        assert_eq!(smallest, Some(0));
+
+        let mut largest = None;
+        runtime.max_element(
+            &data,
+            &mut largest,
+            |a: &i64, b: &i64| a < b,
+            max_part.clone(),
+        );
+        assert_eq!(largest, Some(49));
+    });
+
+    Executor::new(4)
+        .run(&taskflow)
+        .wait()
+        .expect("no task panicked");
+
+    for (name, calls) in [
+        ("find_if", &find_calls),
+        ("find_if_not", &find_not_calls),
+        ("min_element", &min_calls),
+        ("max_element", &max_calls),
+    ] {
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "{name}");
+    }
 }
