@@ -1814,6 +1814,103 @@ the next pass does not answer them a fourth way (issues #129, #130, #133,
   taken again further down the same stack, and the wait never returns. The
   consumer's model of it hit about once in a thousand waits.
 
+- **A scoped graph** (issue #476). `Executor::scope_graph` is `Executor::scope`
+  for work with *edges* in it: a consumer's all-GPU step is a broadcast, a task
+  per GPU and a reduce, all borrowing the caller's locals for one call, and
+  before this the crate had the two halves of that and never both -- a graph
+  whose tasks must be `'static`, or borrowing children with no edges between
+  them, so a stage before and a stage after were sequential code around a scope
+  and no observer or dump saw a graph. Here too upstream has the route already,
+  and unchecked: a `tf::Taskflow` on the stack, `[&]` captures, `precede`, and
+  `executor.corun(taskflow)` before the frame returns, with keeping those
+  captures alive left to the caller. The `'static` bound on
+  `FlowBuilder::emplace` is this port's safe translation of that; `scope_graph`
+  is the other half of it. A real-tree spike that wanted the graph had erased
+  the lifetime on the *consumer's* side instead -- a prebuilt `'static`
+  taskflow whose tasks called a body lent through a `transmute`d
+  `*const dyn Fn` under an `RwLock` -- which is the `unsafe` this removes, as
+  #474 removed a lifetime-erased `Runtime` pointer.
+
+  It adds no third `unsafe` module and no third argument. The erasure is one
+  more `transmute` in `src/executor/scope.rs` beside the two already there,
+  `ScopeGraph::erase_work`, generic over the callable's return type so that the
+  static shape and both conditioner shapes of `Work<R>` share the one site; and
+  the module's `# Design` section carries the argument under "A scoped graph",
+  in the three parts the issue asked for. The run is over before the call
+  returns, which is `Executor::corun`'s existing guarantee -- the frame may
+  edit the taskflow on the next line -- and that is *two* waits inside the one
+  call, the anchor's count and then `Arc::get_mut` on the frame's own hold.
+  Nobody still holds a closure, which is enumerated rather than assumed and
+  comes out shorter than #416's: a graph node's body belongs to the graph, so
+  no worker ever drops one, and what has to be ruled out is reaching a node at
+  all -- which needs a `Job`, every `Job` holds a share of the graph's storage,
+  and `Job::finish` drops that share before it yields the count, so the first
+  wait covers the dequeued jobs and the second covers every copy a counter
+  cannot speak for. And the graph is dropped inside the call, by
+  `ScopeGraph::dispose`, which goes through `Taskflow::clear` so that the
+  uniqueness is *checked* at the one moment it matters rather than assumed.
+  `tests/loom_scope_graph.rs` models the pair of waits with five mutations,
+  "return before the join" on each of the three paths a node can take plus one
+  for each wait alone; the two refusals that keep a task from reaching the
+  builder are `compile_fail` doctests on `ScopeGraph` rather than prose.
+
+  The third erasure also earns the Miri lane's fifth witness, because the one
+  that module already had is `Scope`'s route and runs no node of a graph:
+  loom answers the ordering question and the interpreter answers the other
+  half, whether a worker really does touch a borrowed local after the frame
+  ended. The witness is
+  `scope_graph::a_panicking_task_leaves_its_successors_dropped_unstarted`
+  rather than the suite's cancelled-run case, which was the other candidate,
+  because it is the one of the two in which a closure that was **never
+  called** is dropped inside the call with a guard whose `Drop` writes through
+  a `&mut` into the frame that built it -- the same shape as the `Scope`
+  witness beside it, plus the unwind path -- where the cancelled-run case runs
+  every task it builds and so touches the erased borrows only from bodies. It
+  interprets in 2.0 s in the devcontainer against 7.7 s for the witness
+  already there, so the set stays comfortably inside its per-case cap.
+
+  **Static and conditioner tasks are in; subflow, module and runtime tasks are
+  declined.** The issue left this to the implementer on the test "in, if the
+  same join covers them at no new argument". A condition or multi-condition
+  task passes it exactly: the body differs from a static one only in its return
+  type, which the one erasure already covers, and nothing about who owns or
+  drops it changes -- so the builder has `emplace`, `emplace_condition` and
+  `emplace_multi_condition`, and a borrowed stage can loop or branch. The other
+  three fail it on both halves. Neither extends what the API is *for*: a
+  subflow's children go through `Subflow`, a `FlowBuilder` whose `emplace` is
+  `'static`, and a module's target is an `Arc<Taskflow>`, so the borrow this
+  call exists to allow stops at the node boundary in both cases. And each
+  brings an argument of its own into a module whose deliverable is a single
+  one -- a subflow's subgraph is joined under its own node by the preemption
+  protocol, a module target carries the "not two runs at once" rule, and a
+  runtime body would hand a borrowing task a scheduler handle with its own
+  reachability question. A consumer that wants any of them composes the other
+  way round, putting a `scope_graph` call inside a subflow or module body,
+  which already works. The builder is deliberately *not* a `FlowBuilder` for a
+  reason beyond scope, too: that trait's `graph_mut` hands out `&mut Graph`,
+  and `mem::take` on one would move nodes whose bodies are erased out of the
+  builder and into a `Graph` the builder closure could return.
+
+  **A `Runtime` form is declined**, and unlike `Scope`'s it does not fall out
+  of the same code. The executor route is one call to the existing
+  `Executor::try_corun`, which is the only place both of corun's waits are
+  made; `Runtime::corun` is the no-argument join of what a body spawned, this
+  port having no `Runtime::corun(target)`, so a `Runtime::scope_graph` would
+  have to go to `corun_graph` directly and rebuild the second wait, the
+  topology and the anchor under the runtime's node. It would also buy a caller
+  nothing: a runtime body runs on a worker, so `executor.scope_graph(..)` is
+  already available to it with an `Arc<Executor>` capture, exactly as
+  `Executor::scope` is.
+
+  **The micro-benchmark the issue mentions is declined here**, not measured
+  and not estimated. Pricing a six-node build-and-corun against
+  `Executor::scope` with four children is a measurement, and this repo's rule
+  for those is that they run alone on a quiet box and land in
+  `BENCHMARKS.md` beside the machine and the load -- which is not something a
+  feature PR can honestly do in passing. The expected size is on the record
+  instead: a graph per call, a fan-out of a few nodes, and a consumer that
+  wants reuse owns its data and uses a `Taskflow`.
+
 ## Observers
 
 - **The observer list is one atomic check on the path with no observers, and a
@@ -4671,9 +4768,9 @@ cases, many of them a multi-worker executor over thousands of nodes -- is not a
 job that finishes, and a weekly lane that covers the protocols is worth more
 than one that times out. So the lane runs the unit tests of the three modules
 whose discipline the type system is not checking for them, and then a
-**lifecycle witness set**: four integration cases, one per guarded module, each
-at two workers, the smallest pool in which every ordering those disciplines
-exist for is possible. The second step was the open question #429 was scoped
+**lifecycle witness set**: five integration cases over four guarded modules,
+one apiece and two for `executor::scope`, each at two workers, the smallest
+pool in which every ordering those disciplines exist for is possible. The second step was the open question #429 was scoped
 around, with a decline recorded here as its other branch; the branch taken is
 the lane, because the cost is bounded and measured, and
 [`docs/development.md`](docs/development.md) carries the figures and the cap
@@ -4682,14 +4779,16 @@ per case.
 Three things about that shape are decisions rather than consequences. **The
 witness set is not redundant with the step above it**: the crate's production
 `unsafe` is `executor/notifier.rs` and `executor/scope.rs` and nothing else,
-and no test module the first step selects reaches `scope.rs`, so its two
+and no test module the first step selects reaches `scope.rs`, so its three
 lifetime-erasing `transmute`s are under the interpreter in the witness set
-alone -- which is also why deleting a witness is not a tidy-up. **An ignore
+alone -- which is also why deleting a witness is not a tidy-up, and why
+`scope` has two witnesses rather than one: a route a witness does not run is
+an erasure this lane does not interpret (#476). **An ignore
 cannot hide in either step**: the first fails on an ignored test missing from
 the workflow's own reason table and the second on a witness that does not
 report exactly one passing case, so the answer to "what is ignored and why" is
 that nothing is, and it stays that answer without anybody checking. And **no
-witness is `cfg(miri)`-only**, all four being ordinary members of the gate's
+witness is `cfg(miri)`-only**, all five being ordinary members of the gate's
 `cargo test`, which keeps a case the interpreter depends on from rotting behind
 a flag nothing else builds. The nightly the lane carries is pinned by date in
 the two places that have to agree rather than tracking `nightly`, for the

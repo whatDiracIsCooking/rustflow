@@ -287,7 +287,8 @@ impl Executor {
     /// blocking lock across this call, or across [`Executor::corun_until`],
     /// [`Runtime::corun`](crate::Runtime::corun),
     /// [`TaskGroup::corun`](crate::TaskGroup::corun),
-    /// [`Runtime::scope`](crate::Runtime::scope) or [`Executor::scope`], can
+    /// [`Runtime::scope`](crate::Runtime::scope), [`Executor::scope`] or
+    /// [`Executor::scope_graph`], can
     /// therefore run a job that takes the same lock on the same thread, and
     /// never return: rare, and dependent on which job it is handed. Upstream
     /// warns only that "Blocking a worker can cause deadlock". Release the

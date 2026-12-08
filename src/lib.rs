@@ -205,7 +205,10 @@
 //! [`notifier`](executor::notifier), in the lock-free waiter stack, and
 //! [`scope`](executor::scope), where [`Runtime::scope`] erases a borrowed
 //! child closure's lifetime and is sound only because it joins every child
-//! before returning. The scheduler itself has none. `DESIGN.md` is why the
+//! before returning -- as do [`Executor::scope`] and
+//! [`Executor::scope_graph`], the latter over a whole graph of borrowing
+//! tasks with edges between them, built and dropped inside the one call
+//! through a [`ScopeGraph`]. The scheduler itself has none. `DESIGN.md` is why the
 //! port is shaped the way it is: one entry per decision, grouped by the part
 //! of the port it decides and each naming the issue that took it, the two
 //! consolidations' among them.
@@ -256,7 +259,7 @@ pub use crate::executor::r#async::AsyncHandle;
 pub use crate::executor::corun::CorunError;
 pub use crate::executor::rng::{Xorshift32, Xorshift64};
 pub use crate::executor::run_handle::{Canceller, RunError, RunHandle};
-pub use crate::executor::scope::Scope;
+pub use crate::executor::scope::{Scope, ScopeGraph};
 pub use crate::executor::subflow::JoinError;
 pub use crate::executor::worker::{Worker, WorkerInterface};
 pub use crate::flow_builder::{Callables, Composable, FlowBuilder};
