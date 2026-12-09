@@ -392,16 +392,42 @@ impl Executor {
             // frame owns it: the graph goes under it as
             // `Shared::set_up_topology` puts a `run`'s graph under its own.
             let mut hold = run.take_hold();
-            payload = corun_graph(
-                &mut worker,
-                &GraphOwner::run(&hold),
-                run.topology(),
-                run.anchor(),
-            );
+            if crate::executor::park_joins() {
+                // SPIKE: `corun_graph` with the wait parked, running nothing.
+                let owner = GraphOwner::run(&hold);
+                if owner.has_source_task() {
+                    let parent = run.anchor();
+                    {
+                        let _anchor = parent.base().anchor_explicitly();
+                        worker.shared.schedule_graph(
+                            None,
+                            &owner,
+                            run.topology(),
+                            &parent.as_parent(),
+                        );
+                        parent.park_until_done();
+                    }
+                    payload = parent.base().take_panic();
+                }
+                drop(owner);
+                // The second wait, a copy of a finished job on its way out:
+                // short, so yielded through rather than parked on, and still
+                // running nothing.
+                while Arc::get_mut(&mut hold).is_none() {
+                    std::thread::yield_now();
+                }
+            } else {
+                payload = corun_graph(
+                    &mut worker,
+                    &GraphOwner::run(&hold),
+                    run.topology(),
+                    run.anchor(),
+                );
 
-            // The `# Design` section's second wait, asked on the one
-            // allocation that can answer it.
-            worker.corun_until(|| Arc::get_mut(&mut hold).is_some());
+                // The `# Design` section's second wait, asked on the one
+                // allocation that can answer it.
+                worker.corun_until(|| Arc::get_mut(&mut hold).is_some());
+            }
 
             // Which makes this the last share of the taskflow's storage any
             // run of it holds, so the caller may edit the taskflow the

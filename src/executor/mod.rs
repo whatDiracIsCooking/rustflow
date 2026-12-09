@@ -528,6 +528,20 @@ impl core::fmt::Debug for Executor {
     }
 }
 
+/// SPIKE: whether a group opened by [`Executor::task_group`] (and so
+/// [`Executor::scope`]) and an [`Executor::try_corun`] (and so
+/// [`Executor::scope_graph`]) *park* the waiting worker until their children
+/// are done, rather than corunning: no job of anybody else's is run on the
+/// waiting frame, and the wait costs no CPU. Read once, from
+/// `RUSTFLOW_PARK_JOINS=1`, so that one binary can be timed both ways.
+///
+/// A parked waiter runs none of its own children either, so something else
+/// must: a pool with a free worker, which is the caller's to provide.
+pub(crate) fn park_joins() -> bool {
+    static PARK: OnceLock<bool> = OnceLock::new();
+    *PARK.get_or_init(|| std::env::var_os("RUSTFLOW_PARK_JOINS").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;

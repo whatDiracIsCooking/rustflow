@@ -750,7 +750,8 @@ impl WorkerThread {
                 let base = nested.base();
                 let preempted = base.nstate().load(Ordering::Relaxed) & Node::PREEMPTED != 0;
 
-                if base.join_counter().fetch_sub(1, Ordering::AcqRel) == 1 && preempted {
+                let last = base.join_counter().fetch_sub(1, Ordering::AcqRel) == 1;
+                if last && preempted {
                     // Upstream's `_update_cache(worker, cache, parent)` is
                     // not ported: the parent goes back on a queue like any
                     // other job. A corun's anchor is never preempted and has
@@ -759,6 +760,11 @@ impl WorkerThread {
                     if let Some(job) = nested.resume() {
                         self.schedule(job.clone());
                     }
+                }
+                // SPIKE: a frame parked on a corun anchor is woken here; a
+                // corunning one finds no waiter and polls as before.
+                if last && nested.resume().is_none() {
+                    nested.wake();
                 }
             }
         }

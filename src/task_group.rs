@@ -890,6 +890,10 @@ impl<'a> TaskGroup<'a> {
             let outstanding = || self.anchor.outstanding() == 0;
 
             match &self.route {
+                // SPIKE: parked, running nothing, under the switch.
+                Route::ById { .. } if crate::executor::park_joins() => {
+                    self.anchor.park_until_done();
+                }
                 Route::ById { executor, worker } => {
                     WorkerThread::corun_view(Arc::clone(&executor.shared), *worker)
                         .corun_until(outstanding);

@@ -55,7 +55,8 @@
 //!   `AsyncHandle::wait` is the one wait behind which nothing needs it.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread::{self, Thread};
 
 use super::job::Job;
 use super::run::{Cancellable, Topology};
@@ -156,6 +157,9 @@ pub(crate) struct Nested {
     /// state words are and what the last child to finish re-queues to resume it.
     /// `None` for a corun anchor, which has no node.
     resume: Option<Job>,
+    /// SPIKE: the thread parked in [`Nested::park_until_done`], if any, which
+    /// the decrement that drives an anchor's counter to zero unparks.
+    waiter: Mutex<Option<Thread>>,
 }
 
 impl Parent {
@@ -225,7 +229,34 @@ impl Nested {
         Arc::new(Self {
             anchor: NodeBase::new(),
             resume,
+            waiter: Mutex::new(None),
         })
+    }
+
+    /// SPIKE: parks the calling thread until [`Nested::outstanding`] reads
+    /// zero, running nothing meanwhile. For a corun anchor only (no node to
+    /// resume), whose last decrement calls [`Nested::wake`].
+    ///
+    /// The waiter is registered before the counter is read, under the lock
+    /// `wake` takes, so a decrement to zero either happens before the read
+    /// (which then sees zero) or finds the waiter and unparks it (whose token
+    /// makes the next `park` return). `park` may also return spuriously,
+    /// which the loop absorbs.
+    pub(crate) fn park_until_done(&self) {
+        debug_assert!(self.resume.is_none(), "only a corun anchor is waited on by parking");
+        *self.waiter.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread::current());
+        while self.outstanding() != 0 {
+            thread::park();
+        }
+        *self.waiter.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// SPIKE: unparks the thread waiting in [`Nested::park_until_done`], if
+    /// there is one. Called by the decrement that drove the counter to zero.
+    pub(crate) fn wake(&self) {
+        if let Some(waiter) = self.waiter.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            waiter.unpark();
+        }
     }
 
     /// This parent as a [`Parent`], to schedule a graph under.
