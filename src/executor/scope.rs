@@ -204,9 +204,13 @@
 //! its own doc comment names.
 
 use core::fmt;
-use std::cell::RefCell;
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, Thread};
 
 use crate::executor::corun::CorunError;
 use crate::executor::run_handle::RunError;
@@ -230,6 +234,11 @@ pub struct Scope<'scope, 'call, 'rt: 'call> {
     /// What this scope's children are spawned under, and what its join
     /// waits on.
     route: Route<'call, 'rt>,
+    /// SPIKE: under `RUSTFLOW_PARK_JOINS=1`, an [`Executor::scope`]'s
+    /// children as claims, which its join runs itself if no worker has taken
+    /// them yet, and then parks for the rest. `None` on the runtime route and
+    /// with the switch off.
+    park: Option<Parked<'scope>>,
     /// Invariant over `'scope`. Nothing here can actually reach the
     /// cross-thread attack [`std::thread::Scope`]'s own identical marker
     /// defends against -- the module docs say why -- but the marker costs
@@ -257,6 +266,123 @@ enum Route<'call, 'rt> {
     Group(TaskGroup<'call>),
 }
 
+/// SPIKE: what a parked [`Executor::scope`] join waits on: how many of its
+/// children's bodies have not finished, the thread to wake when none is
+/// left, and the first child's panic, caught inside the child.
+struct ParkState {
+    remaining: AtomicUsize,
+    waiter: Mutex<Option<Thread>>,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+/// SPIKE: one child of a parked scope. The body is taken by whichever runs
+/// it first: the worker its queued job lands on, or the scope's own join.
+/// The job that finds it taken does nothing, and may do so after the scope
+/// has returned, touching nothing the body borrowed: the body itself, the one
+/// thing that borrows, is always taken and run before the join returns.
+struct Claim<'scope> {
+    body: Mutex<Option<Box<dyn FnOnce() + Send + 'scope>>>,
+    state: Arc<ParkState>,
+}
+
+impl Claim<'_> {
+    /// Runs the body if nobody has, its panic caught and kept as the scope's
+    /// first, then counts it finished and wakes the join on the last.
+    fn run(&self) {
+        let body = self
+            .body
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(body) = body else { return };
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(body)) {
+            self.state
+                .panic
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(payload);
+        }
+        if self.state.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(waiter) = self
+                .state
+                .waiter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+        {
+            waiter.unpark();
+        }
+    }
+}
+
+/// SPIKE: a parked scope's shared state and its children's claims.
+struct Parked<'scope> {
+    state: Arc<ParkState>,
+    claims: RefCell<Vec<Arc<Claim<'scope>>>>,
+    /// Whether a runtime-shaped child was spawned: it needs a [`Runtime`]
+    /// the join cannot lend, so it is queued as before and the group is
+    /// joined by corun after the claims.
+    runtime_children: Cell<bool>,
+}
+
+impl<'scope> Parked<'scope> {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(ParkState {
+                remaining: AtomicUsize::new(0),
+                waiter: Mutex::new(None),
+                panic: Mutex::new(None),
+            }),
+            claims: RefCell::new(Vec::new()),
+            runtime_children: Cell::new(false),
+        }
+    }
+
+    /// A claim on `body`, counted outstanding, kept for the join.
+    fn claim(&self, body: Box<dyn FnOnce() + Send + 'scope>) -> Arc<Claim<'scope>> {
+        self.state.remaining.fetch_add(1, Ordering::AcqRel);
+        let claim = Arc::new(Claim {
+            body: Mutex::new(Some(body)),
+            state: Arc::clone(&self.state),
+        });
+        self.claims.borrow_mut().push(Arc::clone(&claim));
+        claim
+    }
+
+    /// The join: every child no worker has taken is run here, newest first,
+    /// and then the thread parks until the bodies running elsewhere finish.
+    /// It parks only while every unfinished body is running on some thread,
+    /// which is `std::thread::scope`'s wait and cannot deadlock the pool.
+    fn join(&self) -> Result<(), RunError> {
+        for claim in self.claims.borrow().iter().rev() {
+            claim.run();
+        }
+        *self
+            .state
+            .waiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(thread::current());
+        while self.state.remaining.load(Ordering::Acquire) != 0 {
+            thread::park();
+        }
+        *self
+            .state
+            .waiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        match self
+            .state
+            .panic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            Some(payload) => Err(RunError::Panicked(payload)),
+            None => Ok(()),
+        }
+    }
+}
+
 impl<'scope, 'call, 'rt> Scope<'scope, 'call, 'rt> {
     /// Runs `f` against this scope, joins every child it spawned, and only
     /// then hands back `f`'s value or re-raises the first failure: the three
@@ -273,9 +399,19 @@ impl<'scope, 'call, 'rt> Scope<'scope, 'call, 'rt> {
 
         // Unconditional: every one of the module docs' three paths reaches
         // this line, which is the join each of them rests on.
-        let joined = match &self.route {
-            Route::Runtime(runtime) => runtime.borrow_mut().try_corun(),
-            Route::Group(group) => group.try_corun(),
+        let joined = match (&self.route, &self.park) {
+            // SPIKE: the group is dropped unjoined; what it still counts are
+            // the jobs of claims already taken, which do nothing.
+            (Route::Group(group), Some(parked)) => {
+                let claims = parked.join();
+                if parked.runtime_children.get() {
+                    claims.and(group.try_corun())
+                } else {
+                    claims
+                }
+            }
+            (Route::Runtime(runtime), _) => runtime.borrow_mut().try_corun(),
+            (Route::Group(group), None) => group.try_corun(),
         };
 
         match result {
@@ -365,6 +501,7 @@ impl Executor {
     {
         let scope = Scope {
             route: Route::Group(self.task_group()?),
+            park: crate::executor::park_joins().then(Parked::new),
             _scope: PhantomData,
         };
         Ok(scope.run(f))
@@ -419,6 +556,7 @@ impl<'rt> Runtime<'rt> {
     {
         Scope {
             route: Route::Runtime(RefCell::new(self)),
+            park: None,
             _scope: PhantomData,
         }
         .run(f)
@@ -462,7 +600,7 @@ impl<'scope, 'call, 'rt> Scope<'scope, 'call, 'rt> {
     where
         F: FnOnce() + Send + 'scope,
     {
-        let body = Self::erase(Box::new(body));
+        let body = self.parked_body(Box::new(body));
         match &self.route {
             Route::Runtime(runtime) => runtime.borrow_mut().silent_async(body),
             Route::Group(group) => group.silent_async(body),
@@ -476,7 +614,7 @@ impl<'scope, 'call, 'rt> Scope<'scope, 'call, 'rt> {
     where
         F: FnOnce() + Send + 'scope,
     {
-        let body = Self::erase(Box::new(body));
+        let body = self.parked_body(Box::new(body));
         match &self.route {
             Route::Runtime(runtime) => runtime.borrow_mut().silent_async_named(name, body),
             Route::Group(group) => group.silent_async_named(name, body),
@@ -529,6 +667,9 @@ impl<'scope, 'call, 'rt> Scope<'scope, 'call, 'rt> {
     where
         F: for<'a> FnOnce(&mut Runtime<'a>) + Send + 'scope,
     {
+        if let Some(parked) = &self.park {
+            parked.runtime_children.set(true);
+        }
         let body = Self::erase_runtime(Box::new(body));
         match &self.route {
             Route::Runtime(runtime) => runtime.borrow_mut().silent_async_runtime(body),
@@ -542,10 +683,28 @@ impl<'scope, 'call, 'rt> Scope<'scope, 'call, 'rt> {
     where
         F: for<'a> FnOnce(&mut Runtime<'a>) + Send + 'scope,
     {
+        if let Some(parked) = &self.park {
+            parked.runtime_children.set(true);
+        }
         let body = Self::erase_runtime(Box::new(body));
         match &self.route {
             Route::Runtime(runtime) => runtime.borrow_mut().silent_async_runtime_named(name, body),
             Route::Group(group) => group.silent_async_runtime_named(name, body),
+        }
+    }
+
+    /// SPIKE: `body` as the job to queue: under a parked scope, a job that
+    /// runs the body's claim; otherwise the body itself. Erased either way.
+    fn parked_body(
+        &self,
+        body: Box<dyn FnOnce() + Send + 'scope>,
+    ) -> Box<dyn FnOnce() + Send + 'static> {
+        match &self.park {
+            Some(parked) => {
+                let claim = parked.claim(body);
+                Self::erase(Box::new(move || claim.run()))
+            }
+            None => Self::erase(body),
         }
     }
 
